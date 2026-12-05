@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "napari-lutify"
+version = "0.2.4"
+description = "Browse microscopy files and compare their channels in napari"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = ["napari>=0.9.2,<0.9.3", "numpy", "qtpy", "superqt", "tifffile", "dask[array]", "nd2>=0.10", "pint", "vispy"]
+
+[project.entry-points."napari.manifest"]
+napari-lutify = "napari_lutify:napari.yaml"
+
+[project.urls]
+Repository = "https://github.com/Threon1007-SU/Napari-Lutify"
+Issues = "https://github.com/Threon1007-SU/Napari-Lutify/issues"
+
+[tool.setuptools.package-data]
+napari_lutify = ["napari.yaml"]

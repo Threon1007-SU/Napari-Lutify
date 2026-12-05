@@ -1,0 +1,54 @@
+name: napari-lutify
+display_name: napari-lutify
+schema_version: 0.2.1
+contributions:
+  commands:
+    - id: napari-lutify.browse
+      title: Open napari-lutify
+      python_name: napari_lutify._widget:NapariLutify
+    - id: napari-lutify.read
+      title: Open ND2 and multichannel TIFF
+      python_name: napari_lutify._reader:get_reader
+  widgets:
+    - command: napari-lutify.browse
+      display_name: napari-lutify
+  readers:
+    - command: napari-lutify.read
+      filename_patterns: ['*.nd2', '*.tif', '*.tiff']
+      accepts_directories: false
+  configurations:
+    appearance:
+      title: napari-lutify Appearance
+      properties:
+        mode:
+          type: string
+          title: Color mode
+          enum: [Follow System, Light, Dark]
+          default: Follow System
+  themes:
+    - id: lutify-windows-light
+      label: Windows Light
+      type: light
+      colors:
+        canvas: '#000000'
+        background: '#f3f3f3'
+        foreground: '#ffffff'
+        primary: '#e5e5e5'
+        secondary: '#cdcdcd'
+        highlight: '#dcecff'
+        text: '#1a1a1a'
+        icon: '#242424'
+        current: '#b9dcff'
+    - id: lutify-windows-dark
+      label: Windows Dark
+      type: dark
+      colors:
+        canvas: '#000000'
+        background: '#202020'
+        foreground: '#2c2c2c'
+        primary: '#363636'
+        secondary: '#4a4a4a'
+        highlight: '#3c5168'
+        text: '#f5f5f5'
+        icon: '#f0f0f0'
+        current: '#224a69'

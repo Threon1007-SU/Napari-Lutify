@@ -1,0 +1,8 @@
+.test-env/
+.conda-cache/
+.test-config/
+.preview/
+__pycache__/
+*.egg-info/
+build/
+dist/
