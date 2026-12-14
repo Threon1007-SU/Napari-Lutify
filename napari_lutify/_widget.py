@@ -10,29 +10,42 @@ from weakref import ReferenceType
 import numpy as np
 from napari import Viewer
 from napari._app_model.actions._file import new_points, new_shapes
+from napari._app_model.constants import MenuId
+from napari._app_model.context import get_context
+from napari._qt._qapp_model import build_qmodel_menu
 from napari._qt.qt_resources import QColoredSVGIcon
 from napari._qt.widgets.qt_viewer_dock_widget import QtViewerDockWidget
 from napari.layers import Image, Labels, Layer
 from napari.layers._source import layer_source
+from napari.layers.utils._link_layers import _UNLINKERS
 from napari.qt import QtViewer
+from napari.qt.threading import create_worker
 from napari.settings import get_plugin_settings
 from napari.utils.theme import get_system_theme, get_theme
 from qtpy import QT6
-from qtpy.QtCore import QRectF, QSignalBlocker, QSize, Qt, QTimer
+from qtpy.QtCore import QItemSelectionModel, QRectF, QSignalBlocker, QSize, Qt, QTimer
 from qtpy.QtGui import QPainter, QPalette, QPen
 from qtpy.QtWidgets import (
-    QApplication, QButtonGroup, QComboBox, QDockWidget, QFileDialog, QHBoxLayout, QHeaderView,
-    QMessageBox, QPushButton, QScrollArea, QStyle, QStyledItemDelegate,
+    QAbstractItemView, QApplication, QButtonGroup, QComboBox, QDialog, QDialogButtonBox, QDockWidget, QFileDialog,
+    QHBoxLayout, QHeaderView, QListWidget, QListWidgetItem, QMessageBox, QPushButton,
+    QScrollArea, QStackedWidget, QStyle, QStyledItemDelegate,
     QStyleOptionViewItem, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
-from ._lut_controls import LutPanel, channel_presentations, readable_channel_color
-from ._montage import ChannelMontage, displayed_bounds
+from ._fluorescence import make_time_sampler
+from ._lut_controls import LutPanel, channel_presentation, channel_presentations, readable_channel_color
+from ._measurement_results import MeasurementRecord, MeasurementResults, time_range_dialog
+from ._measurements import MeasurementOverlay, SuspendedMeasurements
+from ._montage import ChannelMontage, ImageTile, displayed_bounds
 from ._reader import PLUGIN_NAME, get_reader, lutify_metadata, read_microscopy
 
 
 _APPEARANCES = ('Follow System', 'Light', 'Dark')
 _CHILD_TYPES = ('Labels', 'Shapes', 'Points')
+
+
+def _is_image_channel(layer):
+    return isinstance(layer, Image) and not lutify_metadata(layer.metadata, 'child_image', False)
 
 
 def _system_color_mode():
@@ -86,6 +99,7 @@ class _ViewState:
     step: tuple
     order: tuple
     ndisplay: int
+    margins: tuple
     center: tuple
     zoom: float
     angles: tuple
@@ -98,14 +112,15 @@ class _Scene:
     channel: Image | None = None
     active: Layer | None = None
     view: _ViewState | None = None
+    montage_view: tuple | None = None
 
     @property
     def images(self):
-        return [layer for layer in self.layers if isinstance(layer, Image)]
+        return [layer for layer in self.layers if _is_image_channel(layer)]
 
     @property
     def annotations(self):
-        return [layer for layer in self.layers if not isinstance(layer, Image)]
+        return [layer for layer in self.layers if not _is_image_channel(layer)]
 
 
 @dataclass(eq=False)
@@ -138,8 +153,13 @@ class NapariLutify(QWidget):
         self._layer_order = []
         self._visibility = {}
         self._blend_saved = {}
+        self._suspended_links = {}
+        self._child_menu = None
+        self._child_menu_scene = None
         self._current = None
         self._pending = None
+        self._result_worker = None
+        self._result_request = None
         self._file_tree_rows = None
         self._file_items = {}
         self._child_items = {}
@@ -174,6 +194,12 @@ class NapariLutify(QWidget):
         self.appearance.activated.connect(self._set_appearance)
         toolbar.addWidget(self.appearance)
         panel.addLayout(toolbar)
+        self.measurement_tools = QWidget()
+        tools_layout = QHBoxLayout(self.measurement_tools)
+        tools_layout.setContentsMargins(0, 0, 0, 0)
+        tools_layout.setSpacing(3)
+        tools_layout.addStretch(1)
+        panel.addWidget(self.measurement_tools)
         self.file_list = QTreeWidget()
         self.file_list.setAccessibleName('Open image files and child layers')
         self.file_list.setColumnCount(2)
@@ -186,7 +212,13 @@ class NapariLutify(QWidget):
         self.file_list.setExpandsOnDoubleClick(False)
         self.file_list.setAlternatingRowColors(True)
         self.file_list.setItemDelegateForColumn(0, _VisibilityDelegate(self.file_list))
-        self.file_list.currentItemChanged.connect(self._select_file)
+        self.file_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.file_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.file_list.customContextMenuRequested.connect(self._show_child_menu)
+        self._file_selection_timer = QTimer(self)
+        self._file_selection_timer.setSingleShot(True)
+        self._file_selection_timer.timeout.connect(self._select_file)
+        self.file_list.itemSelectionChanged.connect(lambda: self._file_selection_timer.start(0))
         self.file_list.itemChanged.connect(self._toggle_child_visibility)
         self.file_list.itemExpanded.connect(self._remember_file_expansion)
         self.file_list.itemCollapsed.connect(self._remember_file_expansion)
@@ -197,6 +229,12 @@ class NapariLutify(QWidget):
         self.series_box.currentIndexChanged.connect(self._select_series)
         self.series_box.hide()
         panel.addWidget(self.series_box)
+        self.results = MeasurementResults(self)
+        self.results.jump_requested.connect(self._jump_to_result)
+        self.results.profile_requested.connect(self._open_result_profile)
+        self.results.time_requested.connect(self._request_t_range)
+        self.results.cancel_requested.connect(self._cancel_t_range)
+        panel.addWidget(self.results)
 
         actions = QHBoxLayout()
         self.close_file_button = QPushButton('Close File')
@@ -279,6 +317,8 @@ class NapariLutify(QWidget):
         self._native_list_hidden = self._native_list.isHidden()
         self._native_controls = qt_viewer.dockLayerControls
         self._native_controls_hidden = self._native_controls.isHidden()
+        self._native_controls_action = self._native_controls.toggleViewAction()
+        self._native_controls_action_visible = self._native_controls_action.isVisible()
         self._grid_enabled = self.viewer.canvas.grid.enabled
         prior_active = self.viewer.layers.selection.active
         main_window.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, dock)
@@ -286,9 +326,19 @@ class NapariLutify(QWidget):
         dock.title.title.setText(PLUGIN_NAME)
         self._native_list.hide()
         self._native_controls.hide()
+        self._native_controls_action.setVisible(False)
         self.channel_controls = LutPanel()
+        self.channel_controls.copy_requested.connect(self._copy_channel_settings)
+        self._editing_page = QScrollArea()
+        self._editing_page.setFrameShape(QScrollArea.Shape.NoFrame)
+        self._editing_page.setWidgetResizable(True)
+        self._editing_page.setMinimumSize(self.channel_controls.minimumSize())
+        self._editing_page.setWidget(qt_viewer.controls)
+        self._control_pages = QStackedWidget()
+        self._control_pages.addWidget(self.channel_controls)
+        self._control_pages.addWidget(self._editing_page)
         self._controls_dock = QtViewerDockWidget(
-            qt_viewer, self.channel_controls, name='layer controls · LUTs',
+            qt_viewer, self._control_pages, name='Layer Controls',
             area='left', allowed_areas=['left', 'right'], close_btn=False,
             object_name='napari-lutify-controls', add_vertical_stretch=False,
         )
@@ -302,12 +352,24 @@ class NapariLutify(QWidget):
             canvas_layout.insertWidget(dimensions_index, self.channel_bar)
         self.viewer.canvas.grid.enabled = False
         self._montage = ChannelMontage(qt_viewer)
+        self._native_scale_bar_visible = self.viewer.canvas.overlays.scale_bar.visible
+        self.viewer.canvas.overlays.scale_bar.visible = False
         for layer in self.viewer.layers:
             key, series = self._register(layer)
             if isinstance(layer, Image):
                 self._current = key
                 self._groups[key].active_scene = series
-        self._appearance_settings = get_plugin_settings(PLUGIN_NAME).appearance
+        settings = get_plugin_settings(PLUGIN_NAME)
+        self._measurements = MeasurementOverlay(qt_viewer.canvas, self.viewer, settings.measurements, self.measurement_tools)
+        suspended = getattr(qt_viewer, '_lutify_measurements', None)
+        if suspended is not None:
+            suspended.restore(self.viewer.layers, self._measurements, {
+                layer: self._groups[key].scenes[series] for layer, (key, series) in self._membership.items()
+            })
+            del qt_viewer._lutify_measurements
+        self._measurements.tile_requested.connect(self._select_channel)
+        self._measurements.results_changed.connect(self._refresh_results)
+        self._appearance_settings = settings.appearance
         for emitter, callback in self._subscriptions():
             emitter.connect(callback)
         self._apply_appearance()
@@ -346,7 +408,7 @@ class NapariLutify(QWidget):
             (layer.events.name, self._name_changed),
         )
 
-    def _register(self, layer):
+    def _register(self, layer, *, native_insert=False):
         if layer in self._membership:
             return self._membership[layer]
         parent = layer.source.parent
@@ -366,7 +428,9 @@ class NapariLutify(QWidget):
             key = normcase(abspath(associated_path))
             group = self._groups.setdefault(key, _FileGroup(Path(associated_path).name, associated_path))
             series = lutify_metadata(layer.metadata, 'document_scene', 0)
-        elif self._scene is not None and (not isinstance(layer, Image) or layer.source.widget is not None):
+        elif self._scene is not None and (
+            not _is_image_channel(layer) or layer.source.widget is not None or self._child_menu_scene is self._scene
+        ):
             key = self._current
             group = self._groups[key]
             series = group.active_scene
@@ -382,9 +446,23 @@ class NapariLutify(QWidget):
             layer.metadata['napari_lutify_document_scene'] = series
         if not path and isinstance(layer, Labels):
             self._align_derived_labels(layer, scene.images)
-        scene.layers.append(layer)
+        if isinstance(layer, Image) and (scene is self._child_menu_scene or inherited and not _is_image_channel(parent)):
+            # A native conversion changes the layer type while keeping its role in this file.
+            layer.metadata['napari_lutify_child_image'] = True
+        next_layer = None
+        if native_insert:
+            layers = list(self.viewer.layers)
+            next_layer = next((other for other in layers[layers.index(layer) + 1:] if other in scene.layers), None)
+        if next_layer is not None:
+            scene.layers.insert(scene.layers.index(next_layer), layer)
+            self._layer_order.insert(self._layer_order.index(next_layer), layer)
+        else:
+            if native_insert and scene.layers:
+                self._layer_order.insert(self._layer_order.index(scene.layers[-1]) + 1, layer)
+            else:
+                self._layer_order.append(layer)
+            scene.layers.append(layer)
         self._membership[layer] = (key, series)
-        self._layer_order.append(layer)
         self._visibility[layer] = layer.visible
         for emitter, callback in self._layer_subscriptions(layer):
             emitter.connect(callback)
@@ -427,6 +505,9 @@ class NapariLutify(QWidget):
         group = self._groups[key]
         scene = group.scenes[series]
         scene.layers.remove(layer)
+        for pair in tuple(self._suspended_links):
+            if layer in pair:
+                del self._suspended_links[pair]
         self._layer_order.remove(layer)
         self._visibility.pop(layer, None)
         for emitter, callback in self._layer_subscriptions(layer):
@@ -451,10 +532,10 @@ class NapariLutify(QWidget):
     def _layer_inserted(self, event):
         if self._sync or not self._running:
             return
-        key, series = self._register(event.value)
+        key, series = self._register(event.value, native_insert=True)
         if key != self._current:
             self._pending = (key, self._groups[key].active_scene)
-        elif not isinstance(event.value, Image) and self._scene is not None:
+        elif self._scene is not None and event.value in self._scene.annotations:
             self._scene.active = event.value
             self._groups[key].expanded = True
         self._refresh_timer.start(0)
@@ -497,6 +578,7 @@ class NapariLutify(QWidget):
             scene.active = current
         dims, camera = self.viewer.dims, self.viewer.scene.camera
         scene.view = _ViewState(tuple(dims.current_step), tuple(dims.order), dims.ndisplay,
+                                (tuple(dims.margin_left), tuple(dims.margin_right)),
                                 tuple(camera.center), camera.zoom, tuple(camera.angles))
 
     def _restore_view(self, scene):
@@ -505,6 +587,7 @@ class NapariLutify(QWidget):
         if state is None:
             dims.ndisplay = 2
             dims.order = tuple(range(dims.ndim))
+            dims.margin_left = dims.margin_right = (0.0,) * dims.ndim
             dims._go_to_center_step()
             return
         dims.ndisplay = state.ndisplay
@@ -513,6 +596,26 @@ class NapariLutify(QWidget):
         steps = (0,) * max(0, dims.ndim - len(state.step)) + state.step[-dims.ndim:]
         steps = tuple(max(0, min(step, n - 1)) for step, n in zip(steps, dims.nsteps))
         dims.set_current_step(tuple(range(dims.ndim)), steps)
+        dims.margin_left, dims.margin_right = (
+            (0.0,) * max(0, dims.ndim - len(side)) + side[-dims.ndim:] for side in state.margins
+        )
+
+    def _remember_links(self, departing):
+        # LayerList.remove unlinks the layer. In napari 0.9.2 only the link
+        # registry exposes the actual attribute subset for each pair.
+        if not departing:
+            return
+        for left, right, attribute in tuple(_UNLINKERS):
+            a, b = left(), right()
+            if (a in departing or b in departing) and a in self._membership and b in self._membership:
+                pair = tuple(sorted((a, b), key=id))
+                self._suspended_links.setdefault(pair, set()).add(attribute)
+
+    def _restore_links(self):
+        for pair, attributes in tuple(self._suspended_links.items()):
+            if all(layer in self.viewer.layers for layer in pair):
+                self.viewer.layers.link_layers(pair, attributes)
+                del self._suspended_links[pair]
 
     def _refresh_files(self):
         if not self._running or self._sync:
@@ -524,7 +627,7 @@ class NapariLutify(QWidget):
             target = (key, self._groups[key].active_scene) if key is not None else (None, None)
         self._activate(*target, capture=False)
 
-    def _activate(self, key, series=None, *, capture=True):
+    def _activate(self, key, series=None, *, capture=True, selected_layers=None):
         previous = self._scene
         if capture:
             self._capture_view()
@@ -538,6 +641,7 @@ class NapariLutify(QWidget):
         with self._internal_change():
             if changed or membership_changed:
                 self._restore_blending()
+            self._remember_links(set(self.viewer.layers).difference(desired))
             for layer in tuple(self.viewer.layers):
                 if layer not in desired:
                     layer.visible = self._visibility.get(layer, layer.visible)
@@ -545,15 +649,19 @@ class NapariLutify(QWidget):
             for layer in desired:
                 if layer not in self.viewer.layers:
                     self.viewer.add_layer(layer)
+            self._restore_links()
             self._current = key
             if group is not None:
                 group.active_scene = series
             if scene is not None:
                 if changed or membership_changed:
                     self._restore_view(scene)
-                if scene.active not in desired:
-                    scene.active = scene.channel if scene.channel in desired else next(iter(desired), None)
-                self.viewer.layers.selection.active = scene.active
+                if selected_layers is not None:
+                    self.viewer.layers.selection = selected_layers
+                elif changed or scene.active is not None or len(self.viewer.layers.selection) <= 1:
+                    if scene.active not in desired:
+                        scene.active = scene.channel if scene.channel in desired else next(iter(desired), None)
+                    self.viewer.layers.selection.active = scene.active
             else:
                 self.viewer.layers.selection.clear()
         self._refresh_ui()
@@ -578,6 +686,139 @@ class NapariLutify(QWidget):
         self.channel_controls.set_layers(images)
         self.close_file_button.setEnabled(group is not None)
         self._build_channel_bar(images)
+        self._refresh_results()
+
+    def _refresh_results(self):
+        physical_units = self._measurements.uses_physical_units
+        records = [
+            MeasurementRecord(key, series, scene, group.path or group.name, scene.name, trace, physical_units,
+                              trace.stale)
+            for key, group in self._groups.items()
+            for series, scene in group.scenes.items()
+            for trace in self._measurements.traces.get(scene, ())
+            if trace.calibration_layer in scene.images and (
+                trace.sample_context is None or all(layer in scene.images for layer, _ in trace.sample_context[0])
+            )
+        ]
+        self.results.set_records(records)
+
+    def _jump_to_result(self, record):
+        group = self._groups.get(record.key)
+        if group is None or group.scenes.get(record.series) is not record.scene:
+            return None
+        trace = record.trace
+        scene = record.scene
+        if trace.stale:
+            self.results.status.setText('Source changed. Draw a new measurement on the current image.')
+            self.results.status.show()
+            return None
+        if not self.results.busy:
+            self.results.status.hide()
+        if trace.calibration_layer not in scene.images:
+            return None
+        if scene is not self._scene:
+            self._activate(record.key, record.series)
+        dims = self.viewer.dims
+        with self._internal_change():
+            dims.ndisplay = 2
+            offset = dims.ndim - len(trace.order)
+            if offset < 0:
+                return None
+            dims.order = tuple(range(offset)) + tuple(axis + offset for axis in trace.order)
+            dims.margin_left = dims.margin_left[:offset] + trace.margins[0]
+            dims.margin_right = dims.margin_right[:offset] + trace.margins[1]
+            dims.set_current_step(tuple(range(offset, dims.ndim)), trace.frame)
+        if trace.sample_context is not None:
+            source_modes, _ = trace.sample_context
+            for layer, mode in source_modes:
+                if layer in scene.images:
+                    layer.projection_mode = mode
+            if trace.tile_key is None:
+                visible = {layer for layer, _ in source_modes}
+                for layer in scene.images:
+                    self._visibility[layer] = layer in visible
+        self._select_channel(trace.tile_key)
+        self._view_timer.stop()
+        measured = self._measurements._trace_tile(trace)
+        if measured is not None:
+            camera = self.viewer.scene.camera
+            world = measured.reference.to_world(trace.points) + measured.tile.offset
+            screen = self._measurements._project(self._measurements._transform(), world)
+            span = np.maximum(np.ptp(screen, axis=0), 1)
+            factor = (np.asarray(self._measurements.canvas._scene_canvas.size) * 0.8 / span).min()
+            camera.zoom *= min(1, factor)
+            center = (world.min(axis=0) + world.max(axis=0)) / 2
+            camera.center = (*camera.center[:-2], *center)
+            self._measurements.selected_trace = trace
+            self._measurements.select_button.setChecked(True)
+            self._measurements.schedule()
+        return measured
+
+    def _open_result_profile(self, record):
+        if record.trace.profile is not None and not record.trace.stale:
+            self._measurements._show_profile(record.trace)
+
+    def _request_t_range(self, record):
+        if self._result_worker is not None or record.trace.stale:
+            return
+        measured = self._jump_to_result(record)
+        dims = self.viewer.dims
+        axis = record.time_axis
+        if axis is not None:
+            axis += dims.ndim - len(record.trace.order)
+        if measured is None or axis is None or axis not in dims.not_displayed or dims.nsteps[axis] < 2:
+            QMessageBox.information(self, 'Measure T Range', 'Select an area on a 2D slice of a time series.')
+            return
+        frames = time_range_dialog(self, dims.nsteps[axis])
+        if frames is not None and not record.trace.stale:
+            self._start_t_range(record, measured, axis, *frames)
+
+    def _start_t_range(self, record, measured, axis, first, last):
+        world = measured.reference.to_world(record.trace.points)
+        sample = make_time_sampler(measured.calibrations, self.viewer.dims, world, axis)
+        worker = create_worker(sample, first, last, _start_thread=False, _ignore_errors=True)
+        self._result_worker = worker
+        self._result_request = (record, first, last)
+        worker.yielded.connect(self._t_range_progress)
+        worker.returned.connect(self._t_range_ready)
+        worker.errored.connect(self._t_range_error)
+        worker.aborted.connect(self._t_range_aborted)
+        worker.finished.connect(self._t_range_finished)
+        self.results.set_busy(True, f'Measuring T {first}–{last}…')
+        worker.start()
+
+    def _t_range_progress(self, frame):
+        if self._running and self._result_request is not None:
+            _, first, last = self._result_request
+            self.results.set_busy(True, f'Measured {frame - first + 1}/{last - first + 1} frames')
+
+    def _t_range_ready(self, rows):
+        if self._running and self._result_request is not None:
+            record, _, _ = self._result_request
+            group = self._groups.get(record.key)
+            if record.trace.stale:
+                self.results.set_busy(False, 'Source changed. Time series discarded.')
+            elif (group is not None and group.scenes.get(record.series) is record.scene
+                    and self._measurements.record_time_series(record.scene, record.trace, rows)):
+                self.results.set_busy(False, 'Time series added to results.')
+            else:
+                self.results.set_busy(False, 'The area was removed before sampling finished.')
+
+    def _t_range_error(self, error):
+        if self._running and self._result_request is not None:
+            self.results.set_busy(False, f'Could not measure the time series: {error}')
+
+    def _t_range_aborted(self):
+        if self._running and self._result_request is not None:
+            self.results.set_busy(False, 'Time series measurement cancelled.')
+
+    def _t_range_finished(self):
+        self._result_worker = None
+        self._result_request = None
+
+    def _cancel_t_range(self):
+        if self._result_worker is not None:
+            self._result_worker.quit()
 
     def _set_appearance(self, index):
         mode = self.appearance.itemText(index)
@@ -642,6 +883,18 @@ class NapariLutify(QWidget):
                         child.setSizeHint(0, QSize(0, 25))
                         self._child_items[layer] = child
                     actions = QWidget()
+                    actions.setStyleSheet(f'''
+                        QToolButton {{
+                            background: transparent; border: 1px solid transparent;
+                            border-radius: 4px; padding: 0;
+                        }}
+                        QToolButton:enabled:hover {{
+                            background: {theme.highlight.as_hex()};
+                            border-color: {theme.secondary.as_hex()};
+                        }}
+                        QToolButton:enabled:pressed {{ background: {theme.current.as_hex()}; }}
+                        QToolButton:enabled:focus {{ border-color: {theme.current.as_hex()}; }}
+                    ''')
                     layout = QHBoxLayout(actions)
                     layout.setContentsMargins(0, 0, 3, 0)
                     layout.setSpacing(2)
@@ -653,6 +906,8 @@ class NapariLutify(QWidget):
                         button.setFixedSize(24, 24)
                         button.setAutoRaise(True)
                         button.setEnabled(can_create)
+                        if can_create:
+                            button.setCursor(Qt.CursorShape.PointingHandCursor)
                         button.setAccessibleName(f'New {kind}')
                         button.setToolTip(f'New {kind} in {name}')
                         button.clicked.connect(lambda _checked=False, k=key, t=kind: self._create_child(k, t))
@@ -661,7 +916,6 @@ class NapariLutify(QWidget):
         self._sync_file_tree()
 
     def _sync_file_tree(self):
-        scene = self._scene
         with QSignalBlocker(self.file_list):
             for key, item in self._file_items.items():
                 if key in self._groups:
@@ -669,11 +923,19 @@ class NapariLutify(QWidget):
             for layer, item in self._child_items.items():
                 visible = self._visibility.get(layer, layer.visible)
                 item.setCheckState(0, Qt.CheckState.Checked if visible else Qt.CheckState.Unchecked)
-            current = self._child_items.get(scene.active) if scene is not None else None
-            if current is None or not current.parent().isExpanded():
-                current = self._file_items.get(self._current)
-            if current is not self.file_list.currentItem():
-                self.file_list.setCurrentItem(current)
+            selected = [item for layer, item in self._child_items.items()
+                        if layer in self.viewer.layers.selection and item.parent().isExpanded()]
+            if not selected and self._current in self._file_items:
+                selected = [self._file_items[self._current]]
+            current = self.file_list.currentItem()
+            if current not in selected:
+                current = selected[0] if selected else None
+                self.file_list.setCurrentItem(current, 0, QItemSelectionModel.SelectionFlag.NoUpdate)
+            for item in self.file_list.selectedItems():
+                if item not in selected:
+                    item.setSelected(False)
+            for item in selected:
+                item.setSelected(True)
 
     def _remember_file_expansion(self, item):
         self._groups[item.data(0, Qt.ItemDataRole.UserRole)].expanded = item.isExpanded()
@@ -688,6 +950,7 @@ class NapariLutify(QWidget):
                 item.widget().hide()
                 item.widget().deleteLater()
         self._buttons = QButtonGroup(self.channel_bar)
+        self._channel_buttons = {}
         self.channel_bar.setVisible(bool(images))
         if not images:
             return
@@ -713,17 +976,19 @@ class NapariLutify(QWidget):
         ''')
         button.clicked.connect(lambda _checked=False: self._select_channel(layer))
         self._buttons.addButton(button)
+        self._channel_buttons[layer] = button
         self._strip_layout.addWidget(button)
 
-    def _select_file(self, item, _previous):
-        if item is None:
+    def _select_file(self):
+        selected = self.file_list.selectedItems()
+        if not self._running or not selected:
             return
+        item = self.file_list.currentItem()
+        if item not in selected:
+            item = selected[-1]
         value = item.data(0, Qt.ItemDataRole.UserRole)
         if item.parent() is not None:
-            key, series = self._membership[value]
-            self._capture_view()
-            self._groups[key].scenes[series].active = value
-            self._activate(key, series, capture=False)
+            self._select_children(item)
         elif value == self._current:
             self._select_channel(self._channel)
         else:
@@ -731,22 +996,138 @@ class NapariLutify(QWidget):
             group.scene.active = group.scene.channel or next(iter(group.scene.images), None)
             self._activate(value, group.active_scene)
 
+    def _select_children(self, item):
+        layer = item.data(0, Qt.ItemDataRole.UserRole)
+        key, series = target = self._membership[layer]
+        scene = self._groups[key].scenes[series]
+        selection = [layer]
+        if item.isSelected():
+            selection = [
+                child for row in self.file_list.selectedItems() if row.parent() is not None
+                if self._membership.get(child := row.data(0, Qt.ItemDataRole.UserRole)) == target
+            ]
+        if scene is self._scene and set(selection) == set(self.viewer.layers.selection):
+            self._sync_file_tree()
+            return
+        self._capture_view()
+        scene.active = selection[0] if len(selection) == 1 else None
+        self._activate(key, series, capture=False, selected_layers=selection)
+
+    def _show_child_menu(self, position):
+        item = self.file_list.itemAt(position)
+        if not self._running or item is None or item.parent() is None:
+            return
+        self._file_selection_timer.stop()
+        self._select_children(item)
+        if self._child_menu is None:
+            self._child_menu = build_qmodel_menu(MenuId.LAYERLIST_CONTEXT, parent=self.file_list)
+        self._child_menu.update_from_context(get_context(self.viewer.layers))
+        self._child_menu_scene = self._scene
+        try:
+            self._child_menu.exec(self.file_list.viewport().mapToGlobal(position))
+        finally:
+            self._child_menu_scene = None
+
     def _select_series(self, index):
         if index >= 0 and self._current in self._groups:
             self._activate(self._current, self.series_box.itemData(index))
 
-    def _select_channel(self, layer):
+    def _select_channel(self, layer, target_center=None):
         scene = self._scene
         if scene is None:
             return
+        camera = self.viewer.scene.camera
+        center, zoom = tuple(camera.center), camera.zoom
+        was_montage = self._montage.root.visible
+        going_to_montage = layer is None and not was_montage
+        if layer is not None and was_montage:
+            scene.montage_view = (center, zoom)
+            if target_center is None:
+                point = np.asarray(center[-2:])
+                focus = min(self._montage.tiles,
+                            key=lambda tile: np.linalg.norm(point - np.clip(point, *tile.bounds)),
+                            default=None)
+                if focus is not None:
+                    target_center = point - focus.offset
+        if target_center is not None:
+            center = (*center[:-2], *target_center)
         scene.channel = layer
+        if layer in self._channel_buttons:
+            self._channel_buttons[layer].setChecked(True)
         if layer is not None:
             self._visibility[layer] = True
         scene.active = layer if layer is not None else next(iter(scene.images), None)
         with self._internal_change():
             self.viewer.layers.selection.active = scene.active
         self._sync_file_tree()
-        self._apply_view(fit=True)
+        self._apply_view(fit=False, keep_camera=True)
+        if going_to_montage and self._montage.root.visible:
+            if scene.montage_view is not None:
+                center, zoom = scene.montage_view
+            elif len(self._montage.tiles) > 1:
+                self._fit()
+                return
+        camera.center, camera.zoom = center, zoom
+
+    def _lut_copy_targets(self, source):
+        source_key, _ = self._membership[source]
+        name = channel_presentation(source)[0].strip().casefold()
+        targets = {}
+        for key, group in self._groups.items():
+            if key == source_key:
+                continue
+            layers = []
+            for candidate in group.scenes.values():
+                matches = [layer for layer in candidate.images
+                           if channel_presentation(layer)[0].strip().casefold() == name]
+                if len(matches) == 1:
+                    layers.extend(matches)
+            if layers:
+                targets[key] = layers
+        return targets
+
+    def _apply_channel_settings(self, source, targets, keys):
+        for key in keys:
+            for target in targets[key]:
+                target.auto_contrast = False
+                # A lazy image can still be waiting for napari's first-slice limits.
+                target._should_calc_clims = False
+                target.contrast_limits = tuple(source.contrast_limits)
+                target.gamma = source.gamma
+                target.colormap = source.colormap
+
+    def _copy_channel_settings(self, source):
+        targets = self._lut_copy_targets(source)
+        if not targets:
+            QMessageBox.information(self, 'Copy LUT', 'No other open file has a matching channel.')
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f'Copy LUT — {source.name}')
+        dialog.resize(420, 290)
+        layout = QVBoxLayout(dialog)
+        files = QListWidget(dialog)
+        files.setAccessibleName('Files with a matching channel')
+        layout.addWidget(files)
+        for key, layers in targets.items():
+            group = self._groups[key]
+            item = QListWidgetItem(f'{group.name}  ·  {len(layers)}', files)
+            item.setData(Qt.ItemDataRole.UserRole, key)
+            item.setToolTip(group.path or group.name)
+            item.setCheckState(Qt.CheckState.Unchecked)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        apply = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        apply.setText('Copy LUT')
+        apply.setEnabled(False)
+        files.itemChanged.connect(lambda: apply.setEnabled(any(
+            files.item(index).checkState() == Qt.CheckState.Checked for index in range(files.count())
+        )))
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            selected = [files.item(index).data(Qt.ItemDataRole.UserRole) for index in range(files.count())
+                        if files.item(index).checkState() == Qt.CheckState.Checked]
+            self._apply_channel_settings(source, targets, selected)
 
     def _toggle_child_visibility(self, item, column):
         if column != 0 or item.parent() is None:
@@ -773,10 +1154,10 @@ class NapariLutify(QWidget):
 
     def _selection_changed(self, event):
         scene = self._scene
-        if self._sync or scene is None or event.value not in scene.layers:
+        if self._sync or scene is None or (event.value is not None and event.value not in scene.layers):
             return
         scene.active = event.value
-        if isinstance(event.value, Image) and scene.channel is not None:
+        if event.value in scene.images and scene.channel is not None:
             scene.channel = event.value
             self._visibility[event.value] = True
         self._refresh_timer.start(0)
@@ -788,7 +1169,7 @@ class NapariLutify(QWidget):
         self._visibility[layer] = layer.visible
         key, series = self._membership[layer]
         scene = self._groups[key].scenes[series]
-        if not isinstance(layer, Image):
+        if layer in scene.annotations:
             if scene.active is layer and not layer.visible:
                 scene.active = scene.channel or next(iter(scene.images), None)
                 if scene is self._scene:
@@ -809,6 +1190,11 @@ class NapariLutify(QWidget):
         if self._sync or not self._running:
             return
         if event is not None and isinstance(event.source, Layer):
+            if event.type == 'data' and _is_image_channel(event.source):
+                self._measurements.source_changed()
+                self._refresh_results()
+                if self._result_request is not None and self._result_request[0].trace.stale:
+                    self._cancel_t_range()
             if self._scene is None or event.source not in self._scene.layers:
                 return
             if not isinstance(event.source, Image) and event.type == 'data':
@@ -840,19 +1226,20 @@ class NapariLutify(QWidget):
             if layer.blending != 'additive':
                 layer.blending = 'additive'
 
-    def _apply_view(self, *, fit):
+    def _apply_view(self, *, fit, keep_camera=False):
         scene = self._scene
         was_montage = self._montage.root.visible
+        camera = self.viewer.scene.camera
         with self._internal_change():
             if scene is None:
                 self._restore_blending()
                 self._montage.clear()
-                self._native_controls.hide()
-                self._controls_dock.show()
+                self._measurements.set_view(None, ())
+                self._control_pages.setCurrentWidget(self.channel_controls)
                 return
             images = scene.images
             for layer in scene.layers:
-                if isinstance(layer, Image) and scene.channel is not None:
+                if layer in images and scene.channel is not None:
                     layer.visible = layer is scene.channel and self._visibility.get(layer, True)
                 else:
                     layer.visible = self._visibility.get(layer, layer.visible)
@@ -864,10 +1251,16 @@ class NapariLutify(QWidget):
             elif scene.channel is None and not editing:
                 self._montage.show(images)
             else:
+                if was_montage and scene.channel is None:
+                    scene.montage_view = (tuple(camera.center), camera.zoom)
                 self._montage.hide()
-            self._controls_dock.setVisible(not editing)
-            self._native_controls.setVisible(editing)
-        if fit or was_montage != self._montage.root.visible:
+            self._control_pages.setCurrentWidget(self._editing_page if editing else self.channel_controls)
+        tiles = self._montage.tiles
+        if not tiles and visible_images and self.viewer.dims.ndisplay == 2:
+            key = None if scene.channel is None and len(images) > 1 else visible_images[0]
+            tiles = [ImageTile(key, tuple(visible_images), displayed_bounds(self.viewer, visible_images))]
+        self._measurements.set_view(scene, tiles)
+        if fit or (not keep_camera and was_montage != self._montage.root.visible):
             self._fit()
 
     def _fit(self):
@@ -931,10 +1324,23 @@ class NapariLutify(QWidget):
         group = self._groups.get(self._current)
         if group is None:
             return
+        discarded = []
         if any(scene.annotations for scene in group.scenes.values()):
-            answer = QMessageBox.question(self, 'Close File', 'Close this file and discard any unsaved child layers?')
+            discarded.append('unsaved child layers')
+        has_measurements = any(self._measurements.traces.get(scene) for scene in group.scenes.values())
+        if has_measurements:
+            discarded.append('measurement results')
+        if discarded:
+            message = f'Close this file and discard {" and ".join(discarded)}?'
+            if has_measurements:
+                message += '\n\nUse Export CSV to keep the measurements.'
+            answer = QMessageBox.question(self, 'Close File', message,
+                                          QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                          QMessageBox.StandardButton.No)
             if answer != QMessageBox.StandardButton.Yes:
                 return
+        if self._result_request is not None and self._result_request[0].key == self._current:
+            self._cancel_t_range()
         self._montage.clear()
         with self._internal_change():
             self._restore_blending()
@@ -960,6 +1366,11 @@ class NapariLutify(QWidget):
         if not self._running:
             return
         self._running = False
+        self._cancel_t_range()
+        self._result_request = None
+        self.results.set_records([])
+        self.results.set_busy(False)
+        self._file_selection_timer.stop()
         self._refresh_timer.stop()
         self._view_timer.stop()
         self._appearance_timer.stop()
@@ -967,7 +1378,11 @@ class NapariLutify(QWidget):
             emitter.disconnect(callback)
         active = self.viewer.layers.selection.active
         self.channel_controls.set_layers(())
+        self._qt_viewer._lutify_measurements = SuspendedMeasurements(self.viewer.layers, self._measurements)
+        self._measurements.close()
         self._montage.close()
+        self.viewer.canvas.overlays.scale_bar.visible = self._native_scale_bar_visible
+        self._native_controls.setWidget(self._editing_page.takeWidget())
         self._controls_dock.hide()
         self.viewer.window.window_menu.removeAction(self._controls_dock.toggleViewAction())
         self._controls_dock.parentWidget().removeDockWidget(self._controls_dock)
@@ -984,6 +1399,7 @@ class NapariLutify(QWidget):
                 current = self.viewer.layers.index(layer)
                 if current != index:
                     self.viewer.layers.move(current, index)
+            self._restore_links()
             self.viewer.canvas.grid.enabled = self._grid_enabled
             if active not in self.viewer.layers:
                 active = next(iter(self.viewer.layers), None)
@@ -994,6 +1410,7 @@ class NapariLutify(QWidget):
         self._visibility.clear()
         self._current = None
         self._pending = None
+        self._native_controls_action.setVisible(self._native_controls_action_visible)
         self._native_controls.setVisible(not self._native_controls_hidden)
         self._native_list.setVisible(not self._native_list_hidden)
         self.channel_bar.hide()

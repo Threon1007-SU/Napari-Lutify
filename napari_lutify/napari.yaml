@@ -25,6 +25,18 @@ contributions:
           title: Color mode
           enum: [Follow System, Light, Dark]
           default: Follow System
+    measurements:
+      title: napari-lutify Measurements
+      properties:
+        show_scale_bars:
+          type: boolean
+          title: Show Scale Bars
+          default: true
+        ruler_units:
+          type: string
+          title: Measurement Units
+          enum: [Physical Length, Pixels]
+          default: Physical Length
   themes:
     - id: lutify-windows-light
       label: Windows Light

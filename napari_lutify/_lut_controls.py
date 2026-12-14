@@ -241,6 +241,8 @@ class ContrastPlot(QWidget):
 
 
 class ChannelControls(QFrame):
+    copy_requested = Signal(object)
+
     def __init__(self, layer, presentation, parent=None):
         super().__init__(parent)
         self.layer = layer
@@ -282,6 +284,11 @@ class ChannelControls(QFrame):
         auto.setToolTip('Automatically set the black and white limits for this channel')
         auto.clicked.connect(self._auto_contrast)
         header.addWidget(auto)
+        copy = QToolButton()
+        copy.setText('Copy…')
+        copy.setToolTip('Copy black and white limits, gamma, and colormap to matching channels')
+        copy.clicked.connect(lambda: self.copy_requested.emit(self.layer))
+        header.addWidget(copy)
         layout.addLayout(header)
 
         self.body = QWidget()
@@ -466,6 +473,8 @@ class ChannelControls(QFrame):
 class LutPanel(QScrollArea):
     """Scrollable, independent LUT controls for all channels in the current file."""
 
+    copy_requested = Signal(object)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWidgetResizable(True)
@@ -502,6 +511,7 @@ class LutPanel(QScrollArea):
         self._empty.setVisible(not layers)
         for layer in layers:
             card = ChannelControls(layer, presentations[layer])
+            card.copy_requested.connect(self.copy_requested.emit)
             card.header.setChecked(self._expanded.get(layer, True))
             self.cards[layer] = card
             self._layout.insertWidget(self._layout.count() - 1, card)

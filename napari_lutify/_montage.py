@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from math import ceil, sqrt
 
 import numpy as np
@@ -9,6 +10,14 @@ from napari.utils.events import disconnect_events
 from vispy.scene import Node
 from vispy.scene.visuals import Line
 from vispy.visuals.transforms import STTransform
+
+
+@dataclass
+class ImageTile:
+    key: object
+    layers: tuple
+    bounds: np.ndarray
+    offset: tuple = (0.0, 0.0)
 
 
 def displayed_bounds(viewer, layers):
@@ -72,10 +81,12 @@ class ChannelMontage:
         self.merge_frame.order = 1000
         self.merge_frame.set_gl_state('translucent', depth_test=False)
         self.bounds = None
+        self.tiles = []
 
     def hide(self):
         self.root.visible = False
         self.bounds = None
+        self.tiles.clear()
         self.canvas._scene_canvas.update()
 
     def show(self, images):
@@ -97,6 +108,7 @@ class ChannelMontage:
         self.merge_frame.set_data(pos=_frame_positions(combined), color='white', width=1)
         self.merge_frame.visible = True
         self.bounds = combined.copy()
+        self.tiles = [ImageTile(visible[0] if len(images) == 1 else None, tuple(visible), combined)]
         pitch = np.maximum(combined[1] - combined[0], 1e-12) * 1.10
         columns = ceil(sqrt(len(visible) + 1))
         units = self.viewer.layers.extent.units
@@ -111,6 +123,7 @@ class ChannelMontage:
                 offset = pitch * np.asarray(divmod(index, columns))
                 bounds = displayed_bounds(self.viewer, [layer])
                 view.position(offset, bounds, units)
+                self.tiles.append(ImageTile(layer, (layer,), bounds + offset, tuple(offset)))
                 view.parent.visible = True
                 view.frame.visible = True
                 self.bounds[0] = np.minimum(self.bounds[0], bounds[0] + offset)

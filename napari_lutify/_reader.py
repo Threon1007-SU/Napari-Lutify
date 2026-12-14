@@ -30,7 +30,10 @@ WAVELENGTHS = {
     '640': ('magenta', '#f695dc'),
     '647': ('magenta', '#f695dc'),
 }
-_WAVELENGTH_PATTERN = re.compile(r'(?<!\d)(' + '|'.join(WAVELENGTHS) + r')(?!\d)')
+_WAVELENGTH_NUMBERS = '|'.join(WAVELENGTHS)
+_WAVELENGTH_PATTERN = re.compile(r'(?<!\d)(' + _WAVELENGTH_NUMBERS + r')(?!\d)')
+_NAMED_WAVELENGTH = re.compile(r'(?<![a-z0-9.])(' + _WAVELENGTH_NUMBERS + r')(?=\s*nm\b|[^a-z0-9.]|$)',
+                               re.IGNORECASE)
 
 
 def lutify_metadata(metadata, key, default=None):
@@ -38,6 +41,11 @@ def lutify_metadata(metadata, key, default=None):
 
 
 def known_wavelength(name, excitation=None):
+    label = str(name or '').strip()
+    # A channel can be named for a laser line while its filter metadata lists a different line.
+    named = set(_NAMED_WAVELENGTH.findall(label))
+    if len(named) == 1:
+        return named.pop()
     if excitation is not None:
         try:
             wavelength = str(round(float(excitation)))
@@ -45,8 +53,8 @@ def known_wavelength(name, excitation=None):
             wavelength = None
         if wavelength in WAVELENGTHS:
             return wavelength
-    match = _WAVELENGTH_PATTERN.search(str(name or ''))
-    return match.group() if match else None
+    possible = set(_WAVELENGTH_PATTERN.findall(label))
+    return possible.pop() if len(possible) == 1 else None
 
 
 def get_reader(path):
@@ -110,10 +118,22 @@ def _read_tiff(path):
         for index, series in enumerate(tif.series):
             image = images[index] if index < len(images) else None
             channels, calibration = _ome_image_metadata(image)
-            for axis, value in _tiff_calibration(series.pages[0], tif.imagej_metadata).items():
+            first_page = next((page for page in series.pages if page is not None), None)
+            for axis, value in _tiff_calibration(first_page, tif.imagej_metadata).items():
                 calibration.setdefault(axis, value)
             axes = tuple(series.axes)
-            data = _lazy_tiff(path, index, series)
+            data, prefix = _lazy_tiff(path, index, series, first_page)
+            # Contiguous TIFFs can store a single page entry for the whole series.
+            # Inspect the stored entries without loading all their IFDs from disk.
+            missing = tuple(i for i, page in enumerate(getattr(series, '_pages', series)) if page is None)
+            missing_planes = ()
+            if missing:
+                # With a known page layout, retain the indices of the absent planes.
+                # If the layout is unknown, measurements cannot identify the missing region.
+                missing_planes = ((),) if prefix is None else tuple(
+                    tuple((axis, int(value)) for axis, value in enumerate(np.unravel_index(i, prefix)))
+                    for i in missing
+                )
             source_metadata = {
                 'ome_xml': xml,
                 'imagej_metadata': tif.imagej_metadata,
@@ -121,28 +141,30 @@ def _read_tiff(path):
                 'tiff_series_shape': series.shape,
             }
             name = (image.get('Name') if image is not None else None) or series.name or f'Series {index + 1}'
-            result.extend(_split_channels(data, axes, channels, calibration, index, name, source_metadata))
+            result.extend(_split_channels(data, axes, channels, calibration, index, name,
+                                          source_metadata, missing_planes=missing_planes))
     return result
 
 
-def _lazy_tiff(path, index, series):
+def _lazy_tiff(path, index, series, page):
     """Build a plane-chunked array without retaining an open TIFF handle."""
     shape = tuple(series.shape)
-    page = next((page for page in series.pages if page is not None), None)
     if page is None:
-        return da.zeros(shape, dtype=series.dtype, chunks='auto')
+        return da.zeros(shape, dtype=series.dtype, chunks='auto'), None
     for cut in range(len(shape) + 1):
         if prod(shape[:cut]) == len(series.pages) and prod(shape[cut:]) == prod(page.shape):
             prefix, plane = shape[:cut], shape[cut:]
             chunks = tuple((1,) * size for size in prefix) + tuple((size,) for size in plane)
-            return da.map_blocks(
+            data = da.map_blocks(
                 _read_tiff_block, dtype=series.dtype, chunks=chunks,
                 meta=np.empty((0,) * len(shape), dtype=series.dtype),
                 path=str(Path(path).resolve()), series_index=index, prefix=prefix, plane=plane,
                 pixel_dtype=series.dtype.str,
             )
+            return data, prefix
     warnings.warn('This TIFF series cannot be read plane by plane. It will be decoded in full when first displayed.', stacklevel=2)
-    return da.from_delayed(delayed(tifffile.imread)(str(Path(path).resolve()), series=index), shape=shape, dtype=series.dtype)
+    data = da.from_delayed(delayed(tifffile.imread)(str(Path(path).resolve()), series=index), shape=shape, dtype=series.dtype)
+    return data, None
 
 
 def _read_tiff_block(path, series_index, prefix, plane, pixel_dtype, block_info=None):
@@ -249,11 +271,16 @@ def _tiff_calibration(page, imagej):
     return result
 
 
-def _split_channels(data, axes, channels, calibration, scene_index=0, scene_name='Series 1', source_metadata=None):
+def _split_channels(data, axes, channels, calibration, scene_index=0, scene_name='Series 1', source_metadata=None,
+                    *, missing_planes=()):
     axes = tuple(axes)
     if 'S' in axes and axes[-1] != 'S' and data.shape[axes.index('S')] in (3, 4):
         sample = axes.index('S')
-        data = data.transpose([i for i in range(len(axes)) if i != sample] + [sample])
+        order = [i for i in range(len(axes)) if i != sample] + [sample]
+        data = data.transpose(order)
+        if missing_planes:
+            missing_planes = tuple(tuple((order.index(axis), value) for axis, value in plane)
+                                   for plane in missing_planes)
         axes = tuple(axis for axis in axes if axis != 'S') + ('S',)
     channel_axis = axes.index('C') if 'C' in axes else None
     count = data.shape[channel_axis] if channel_axis is not None else 1
@@ -289,11 +316,23 @@ def _split_channels(data, axes, channels, calibration, scene_index=0, scene_name
         axis_calibration = [calibrated.get(axis, (1.0, 'pixel' if axis in 'ZYX' else 'dimensionless')) for axis in display_axes]
         metadata = {
             **(source_metadata or {}),
+            'napari_lutify_pixel_size_um': tuple(
+                value if unit == 'micrometer' else None for value, unit in axis_calibration
+            ),
             'napari_lutify_name': name, 'channel_original_name': raw_name,
             'channel_excitation_nm': excitation, 'channel_wavelength': wavelength,
             'channel_index': index, 'channel_metadata': raw, 'channel_duplicate': counts[base] > 1,
             'napari_lutify_scene': scene_index, 'napari_lutify_scene_name': scene_name,
         }
+        if missing_planes:
+            absent = tuple(
+                tuple((axis - int(channel_axis is not None and axis > channel_axis), value)
+                      for axis, value in plane if axis != channel_axis)
+                for plane in missing_planes
+                if all(axis != channel_axis or value == index for axis, value in plane)
+            )
+            if absent:
+                metadata['napari_lutify_missing_tiff_planes'] = absent
         result.append((data[tuple(selection)], {
             'name': name,
             'rgb': rgb,
