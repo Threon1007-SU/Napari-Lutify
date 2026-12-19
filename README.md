@@ -1,115 +1,86 @@
 # Napari-Lutify
 
-Napari-Lutify is a napari plugin for browsing multichannel microscopy images, comparing fluorescence channels, and editing annotations. It groups images and annotations by file and puts the display controls for each channel in one place.
+Napari-Lutify is a fluorescence microscopy workstation plugin for napari designed for life science researchers. It unifies multichannel image browsing, real-time LUT histogram display, professional ROI and time-series analysis, non-destructive image processing, segmentation, colocalization, publication figure/video export, project auto-recovery, and batch workflows in one clean interface.
 
-## Features
+## What's New in 0.3.0
 
-- Browse ND2 and TIFF files, including multichannel and multi-series OME-TIFF. Use the series selector to switch between fields of view in the same file.
-- View channels individually or select **All** for an additive merge alongside the individual channels. The tiled view is available in 2D.
-- Adjust black and white limits, gamma, opacity, and colormap independently for each channel.
-- Show calibrated scale bars and use line or lasso tools for distance, area, and fluorescence measurements.
-- Create **Labels**, **Shapes**, and **Points** layers from the file row. Expand the row to select, edit, or show and hide its child layers.
-- Use **Follow System**, the default appearance, or select **Light** or **Dark**. On Windows, **Follow System** uses the Windows app color mode.
+### 1. Enhanced Image Display System
+- **Real Grayscale Histogram**: Every channel card plots the live pixel intensity distribution directly behind the gamma transfer curve, with **Linear / Log** toggle, **Current Frame / Entire Stack / Selected ROI** sampling scopes, **Percentile** auto-contrast presets, **Invert**, **Reset**, and **Saturation Warning** (distinguishing under-black in blue, display clipping in red, and true detector/sensor saturation such as 12-bit 4095 or 16-bit 65535 in magenta).
+- **Link Views (Multi-File Comparison)**: Ctrl-select multiple open files and click **Compare** to inspect them side-by-side with independent checkboxes for **Zoom**, **Pan**, **LUT**, **Time**, **Z**, **Channels**, **Crosshair**, and **Physical Scale Sync** (matching physical magnification across different objectives/pixel sizes).
+- **Magnifier & Pixel Inspector**: Floating live magnifier showing pixel and physical coordinates, per-channel raw values and local neighborhood mean/SD, region freezing, and **Pin Region for Figure** inset capture.
+- **Image Properties & Channel Mapping**: Right-click any file row → **Properties** to inspect auto-detected metadata (size, bit depth, significant bits, pixel size, Z step, time interval, frames, objective, exposure, laser power, acquisition date) with provenance source tracking, edit/override missing calibration, and manually correct misidentified channels (e.g., reassigning `488` misdetected as `405`).
+
+### 2. Professional Illustrator-Style Toolbar
+- Compact two-row icon toolbar with click-to-activate and long-press subtool menus:
+  - **Select** (Single, Multi, Box)
+  - **Line** (Ruler, Line Mean Intensity, Intensity Profile, Polyline Length, **Kymograph**)
+  - **Lasso** (Area, Area Mean Intensity, Perimeter & Mean, Integrated Density)
+  - **Rectangle** (Rectangle, Square, Fixed-Size Rectangle)
+  - **Ellipse** (Ellipse, Circle, Fixed-Radius Circle)
+  - **Brush** (Paint, Eraser, Flood Fill on Labels)
+  - **Magic Wand** (Similar-Intensity Flood & Connected Region → editable polygon contour & ROI)
+  - **Crop** (Single & Batch Crop across open files)
+  - **Angle** (3-point angle measurement)
+  - **Counter** (Manual & Multi-Category numbered counters)
+  - **Text** (Text label, Arrow annotation, Auto-numbered callouts)
+  - **Eyedropper** (Pixel & local 5×5 mean intensity sampler)
+
+### 3. Complete ROI Manager & Set Measurements
+- Collapsible **ROI Manager** below the file list supporting rename, groups/categories, individual colors, visibility toggles, locking, copy/paste, cross-file copy, JSON save/load, and conversions between **Shapes**, **Labels**, and ROIs.
+- **Reactive Boolean & Morphological ROI Operations**: `Union`, `Intersection`, `Subtract` (e.g. \(ROI_{\text{NonCrystal}} = ROI_{\text{Cell}} \setminus ROI_{\text{Crystal}}\)), `XOR`, `Expand`, `Shrink`, `Ring` (physical µm annulus), and `Invert`. Derived ROIs automatically recompute when source contours change.
+- **Set Measurements**: Configurable ImageJ-style quantitative metrics covering Geometry (Area, Perimeter, Length), Intensity (Mean, Min, Max, Median), Statistics (SD, Variance, CV), Integrated Density, Morphology (Circularity, Solidity, Aspect Ratio), Dimensions (Feret, Major/Minor Axis), Position (Centroid, Center of Mass), and Multichannel Ratio / Pearson Correlation, with CSV and Excel (`.xlsx`) export.
+
+### 4. Time Series Analysis, Peak Kinetics, Events & Kymograph
+- **Expandable Time Trace Panel**: Interactive fluorescence curve panel synced bidirectionally with napari's time slider (play sync cursor + click curve to jump frame), supporting real ND2/OME per-frame timestamps, **Overlay / Stacked** layout, interactive Shift-drag baseline \(F_0\) selection, and 7 normalization modes (`Raw`, `Background Corrected`, `F/F0`, `ΔF/F0`, `ΔF`, `Z-score`, `Channel Ratio`).
+- **Peak Analysis**: Automatic oscillation peak detection (`find_peaks` + Savitzky-Golay smoothing) with manual click-to-add/remove peak editing, reporting Peak Count, Amplitude, Frequency, Period, Rise Time (10–90%), Decay Time (90–10%), FWHM, AUC, Inter-Peak Interval, and cross-ROI **Phase Difference** and **Time Lag**.
+- **Experimental Event Markers**: Right-click the time axis to annotate perfusion/drug events (e.g., `Buffer Exchange`, `ATP`) with custom colors, durations, and notes.
+- **Kymograph**: Space-time analysis along lines/polylines with interactive tilted-line wave propagation velocity measurement.
+
+### 5. Non-Destructive Image Processing (`Process` Menu)
+- Unified dialog (`Source`, spatial units `µm / px`, `Current Frame / Entire Stack / Selected ROI`, `Live Preview`, `Create New Layer`) preserving raw data by default and attaching full processing provenance (right-click child layer → **Processing History…** to inspect or re-run).
+- Algorithms: Rolling Ball & ROI Background Subtraction, Gaussian Blur, Median Filter, Unsharp Mask, Hot Pixel Removal, CLAHE, Intensity Projections (Max/Mean/Min/Median/SD/Sum), Transform (Rotate/Flip/Crop/Scale), Image Math & Channel Ratio, Time-Series Drift Correction, Multi-Channel Spatial Registration, Photobleaching Correction (Exponential/Ratio/Histogram), Flat-Field Correction, and Richardson–Lucy Deconvolution.
+
+### 6. Automatic Segmentation (3 Stages)
+- **Threshold & Watershed**: Manual, Otsu, Triangle, Li, Yen, Local Gaussian, and Local Sauvola with live red canvas overlay, min/max area filtering, hole filling, and watershed separation.
+- **Analyze Particles**: Multi-channel object quantification with live morphometric filtering and click-row-to-locate on the image canvas.
+- **Extensible Model Segmentation**: Optional lazy-loaded backends for **Cellpose** (pretrained & custom weights), **StarDist**, **SAM**, and **Custom PyTorch (`.pt`) / ONNX (`.onnx`)** models, plus `register_segmentation_backend()` for lab-specific models.
+
+### 7. Multi-Channel Colocalization
+- Pearson's \(r\), Spearman's \(\rho\), Manders' \(M_1/M_2\), Costes automatic threshold, 2D density cytofluorogram (Linear/Log), colocalization mask layer, ROI-restricted & time-course colocalization, and **bidirectional scatter-plot brushing ↔ image pixel highlighting**.
+
+### 8. Publication Figure & Synced Video Export
+- **Figure Composer**: Custom channel ordering, Merge placement, rows/cols/spacing, black/white background, panel letters (`A, B, C`), calibrated scale bars, pinned magnifier insets, and vector ROI overlays. Exports **PNG**, **TIFF**, calibrated **OME-TIFF**, and **PDF / SVG** (full-res raster images + Illustrator-editable vector text, scale bars, and contours).
+- **Video Export**: Exports **MP4** and **GIF** with custom FPS, timestamps, playback speed multiplier, scale bars, multi-channel tiling, ROI overlays, and **synchronized live fluorescence curves with experimental event markers**.
+
+### 9. Project Persistence (`.lutify`) & Crash Recovery
+- Lightweight `.lutify` project files referencing raw ND2/TIFF data (storing Labels/processed child arrays compressed in `.lutify.assets/`), preserving LUTs, channels, annotations, ROIs, events, history, pinned insets, and notes.
+- Includes periodic atomic auto-save, crash recovery, recent projects, unsaved indicator, rolling version history snapshots, missing-file relinking, and portable zip packing.
+
+### 10. Operation History & Resumable Batch Workflows
+- Collapsible **History** panel with one-click **Save as Workflow…**, visual **Workflow Editor** (toggle/edit/reorder steps), and **Batch Runner** with progress, Pause/Resume, Cancel, error logging, checkpoint resume, per-file parameter logs, and combined CSV/XLSX output.
 
 ## Installation
 
-Napari-Lutify supports Python 3.11 or later and napari 0.9.2. Install it into the same Python environment that runs napari.
-
-If you are setting up a new environment, install napari with a Qt backend first.
+Napari-Lutify supports Python 3.11 or later and napari 0.9.2.
 
 ```sh
 python -m pip install "napari[pyside6]==0.9.2"
+python -m pip install -e .
 ```
 
-Install the plugin from GitHub.
+Optional model/video extras:
 
 ```sh
-python -m pip install "git+https://github.com/Threon1007-SU/Napari-Lutify.git"
+python -m pip install ".[video,cellpose]"
 ```
 
-Start or restart napari and choose **Plugins → napari-lutify**.
-
-## Quick start
-
-1. Click **Open Images…** and select an image file. Open multiple files to switch between them in the file list.
-2. Use the buttons below the canvas to switch between **All** and individual channels.
-3. In a channel's LUT controls, drag the black and white markers or enter intensity limits in the numeric fields. Scroll over the plot to zoom and drag the horizontal scrollbar to pan. **Fit** zooms to the current limits, **Full** shows the full range, and **Auto** calculates new limits.
-4. Use the three icons on an image file row to create child layers. Click the arrow to expand the row and click a child layer's name to edit it. A dot in the box beside the child means it is visible.
-
-ND2 time series open at the first frame (T = 0). Switching files stops playback and returning to an open file restores its last position. When you move quickly through the list, the viewer skips intermediate selections and opens the last selected file. ND2 stacks without a time axis start at the first plane of the leading stack axis.
-
-Right-click a file or child layer to open napari's layer menu with **Delete** at the bottom. On a file row, native commands target the selected image channel, or the first channel in **All**. **Delete** removes the whole file group from the viewer after confirmation and leaves the file on disk untouched.
-
-Select multiple child layers in the same series with **Ctrl** or **Shift** for commands such as **Link Layers**. On child rows, **Delete** immediately removes the selected unlocked child layers.
-Switching files or series preserves links between child layers, including links limited to specific properties.
-
-Creating or selecting a **Shapes** layer keeps your zoom, image position, and channel layout. In **All**, draw on the upper-left merge. The individual tiles are previews. To annotate a single channel, open that channel and select the Shapes layer.
-
-Channel switches keep the zoom, the same image region, and the current T/Z position. Double-click a channel tile in **All** with Line and Lasso inactive to center the single-channel view on that point. Return to **All** to recover its last viewport.
-
-Use **Copy…** in a channel's LUT controls to apply its black and white limits, gamma, and colormap to the matching channel in selected open files. A series is eligible when it has one unambiguous channel of that name.
-
-Use napari's **Save All Layers** to save the actual layers in the current series. **Restore napari** brings back the standard panels and all open layers.
-
-## Scale bars and measurement tools
-
-In 2D, calibrated images show a scale bar in their lower-right corner. In **All**, the merge and each channel tile can show their own bar. The bar updates as you zoom and is omitted when the file lacks calibration. Use **Measurement Settings → Show Scale Bars** in the toolbar above the file list.
-
-Click **Line** or **Lasso** to activate its current tool. Click the adjacent arrow or hold the icon to choose a tool from its menu.
-
-- **Line** offers **Ruler**, **Line Mean Intensity**, and **Intensity Profile**. Click two endpoints to measure. The intensity profile opens in a plot window with distance from the first point on the horizontal axis and raw fluorescence intensity on the vertical axis.
-- **Lasso** offers **Area** and **Area Mean Intensity**. Press and drag around a region, then release. You can also click once, trace the contour with the pointer, and click again to finish. The lasso uses napari's vertex spacing and simplification settings.
-- **Select** is the first toolbar button and can stay on while Line or Lasso is active. Click a measurement line or polygon outline to highlight it. Drag either handle of a selected line to recalculate its result. Press **Delete** to remove the selection or choose **Undo Measurement Change** from **Measurement Settings** to undo the most recent measurement change in the current series. Drag to pan as usual in Select or Line mode. Hold **Space** to use napari's panning gesture while a Lasso tool is active.
-
-Intensity measurements use the current source plane or napari's current thick-slice projection, before LUT or display adjustments. Measurements report **No valid pixels** when a missing TIFF plane overlaps the sampled region or contributes to the projection. Line samples are bilinearly interpolated at no more than one source pixel apart, including for Float16 TIFFs. Lasso area and intensity use the even-odd fill of the contour. On the merged image, results are reported per channel.
-
-Line and lasso measurement clicks take precedence over native annotation editing on the same image. Use **Space** to pan while an annotation editing mode is active.
-
-Choose physical units or pixels in **Measurement Settings**. Physical measurements fall back to pixels when the required calibration is missing. **Esc** cancels an in-progress measurement or endpoint drag. Press it again to leave the active tool. Use **Clear Measurements** to remove the temporary measurements for the current series.
-
-### Measurement results
-
-Expand **Results** below the file list to see measurements from all open files and series. Click a row to return to its source file, channel, T/Z position, and region. Double-click a profile row or use **Open Profile** to reopen its plot.
-
-Select an area measurement on a time series and click **Measure T Range…**. Choose the first and last T indices, inclusive. Lutify samples the same region on each frame and reports the mean per channel with the recorded Z slice and projection settings.
-
-Use **Export CSV…** to save scalar measurements, profile samples, and per-frame intensity values. The export includes the source file and series, channel, T/Z indices, units, ROI coordinates, projection modes, and both slice margins for each hidden axis. **Measurement Units** applies to the canvas, Results, profiles, and CSV. Closing a file with measurements asks for confirmation before discarding its results.
-
-Hiding the panel or choosing **Restore napari** keeps completed measurements and undo history in the same viewer while their source layers remain open. Export before closing the viewer. Renaming a channel keeps the original name on existing measurements, including subsequent samples of the same region.
-
-When napari reports a change to image data, earlier results remain available for export with **Source changed** status. Lutify hides their overlays and prevents further sampling into those records. Draw a new measurement to sample the updated image. Code that edits an array in place must notify napari with `layer.events.data(value=layer.data)` or assign the updated array to `layer.data`.
-
-The CSV uses zero-based axis indices. `axis_labels` lists image axes, `roi_data_axes` gives the two axes of the ROI coordinates, and `slice_indices` maps each hidden axis number to its fixed index for that row. For example, on an XZ view of a TZYX image, `{"0": 1, "2": 5}` identifies T=1 and Y=5. The Z column is blank because the ROI spans Z. `source_status` distinguishes current and historical data.
-
-## Open automatically at startup
-
-Find the installed startup script from the same Python environment.
-
-```sh
-python -c "from pathlib import Path; import napari_lutify; print(Path(napari_lutify.__file__).with_name('_startup.py'))"
-```
-
-Select that file in napari under **Settings → Application → Startup script**. The plugin opens automatically the next time you start napari. If you already use a startup script, add the call below to it.
-
-```python
-import napari
-
-viewer = napari.current_viewer()
-if viewer is not None:
-    viewer.window.add_plugin_dock_widget("napari-lutify")
-```
-
-## Development
-
-From a clone, install the plugin in an isolated environment with napari and Qt, then run the demo or the test suite.
+## Development & Testing
 
 ```sh
 python -m pip install -e .
 python -m napari_lutify --demo
 python -m unittest discover -s tests -v
 ```
-
-The demo generates a synthetic two-channel image. The regression tests exercise the Qt interface and require a graphical session.
 
 ## License
 

@@ -2,9 +2,13 @@ from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
+from datetime import datetime
+import json
+import os
 from os.path import abspath, normcase
 from pathlib import Path
 from sys import platform
+import uuid
 from weakref import ReferenceType
 
 import numpy as np
@@ -14,30 +18,68 @@ from napari._app_model.constants import MenuId
 from napari._app_model.context import get_context
 from napari._qt._qapp_model import build_qmodel_menu
 from napari._qt.widgets.qt_viewer_dock_widget import QtViewerDockWidget
-from napari.layers import Image, Labels, Layer, Shapes
+from napari.layers import Image, Labels, Layer, Points, Shapes
 from napari.layers._source import layer_source
 from napari.layers.utils._link_layers import _UNLINKERS
 from napari.qt import QtViewer
 from napari.qt.threading import create_worker
 from napari.settings import get_plugin_settings
+from napari.utils.colormaps import Colormap
+from napari.utils.notifications import show_warning
 from napari.utils.theme import get_system_theme, get_theme
 from qtpy import QT6
 from qtpy.QtCore import QItemSelectionModel, QRectF, QSignalBlocker, QSize, Qt, QTimer
-from qtpy.QtGui import QPainter, QPalette, QPen
+from qtpy.QtGui import QColor, QPainter, QPalette, QPen
 from qtpy.QtWidgets import (
-    QAbstractItemView, QApplication, QButtonGroup, QComboBox, QDialog, QDialogButtonBox, QDockWidget, QFileDialog,
-    QHBoxLayout, QHeaderView, QListWidget, QListWidgetItem, QMessageBox, QPushButton,
-    QScrollArea, QStackedWidget, QStyle, QStyledItemDelegate,
-    QStyleOptionViewItem, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QAbstractItemView, QApplication, QButtonGroup, QComboBox, QDialog, QDialogButtonBox,
+    QDockWidget, QFileDialog, QFrame, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
+    QListWidget, QListWidgetItem, QMenu, QMessageBox, QPushButton, QScrollArea,
+    QSizePolicy, QStackedWidget, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
+    QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
+from ._colocalization import ColocalizationDialog
+from ._display_tools import (
+    ImagePropertiesDialog, LinkViewsDialog, MagnifierDialog, PinnedInset,
+    _axis_index, _layer_pixel_size_um, extract_2d_plane,
+)
+from ._export import FigureExportDialog, VideoExportDialog, export_ome_tiff
 from ._fluorescence import make_time_sampler
 from ._icons import tool_icon
-from ._lut_controls import LutPanel, channel_presentation, channel_presentations, readable_channel_color
+from ._lut_controls import (
+    _BASE_COLORMAPS, _DISPLAY_FLAGS, LutPanel, channel_presentation,
+    channel_presentations, readable_channel_color,
+)
 from ._measurement_results import MeasurementRecord, MeasurementResults, time_range_dialog
 from ._measurements import MeasurementOverlay, SuspendedMeasurements
 from ._montage import ChannelMontage, ImageTile, displayed_bounds
-from ._reader import PLUGIN_NAME, get_reader, lutify_metadata, read_microscopy
+from ._plane_cache import invalidate_layer_planes
+from ._processing import (
+    PROCESS_SPECS, ProcessDialog, ProcessingHistoryDialog, build_history_entry,
+    cropped_layer_geometry, derived_layer_geometry, execute_process_operation,
+    slice_crop_lazy, transform_image_op,
+)
+from ._project import (
+    ProjectNotesDialog, VersionHistoryDialog, autosave_dir, cleanup_temp_files,
+    list_recovery_snapshots, load_recent_projects, pack_project, record_recent_project,
+    resolve_assets_dir, resolve_project_files, save_project, snapshot_project_state,
+    write_project_snapshot,
+)
+from ._reader import PLUGIN_NAME, apply_channel_override, get_reader, lutify_metadata, read_microscopy
+from ._roi_manager import (
+    ROIBooleanDialog, ROIManagerModel, ROIManagerWidget, ROIMeasurementTableDialog,
+    ROIRecord, SetMeasurementsConfig, SetMeasurementsDialog, export_measurement_rows,
+    labels_array_to_rois, measure_roi_on_planes, rois_to_labels_array, shapes_data_to_rois,
+)
+from ._segmentation import AnalyzeParticlesDialog, ModelSegmentationDialog, ThresholdDialog
+from ._timeseries import (
+    ExperimentalEvent, KymographDialog, TimeTracePanel, build_trace_extraction_plan,
+    compute_kymograph, extract_multi_roi_traces, iter_multi_roi_traces_from_plan,
+)
+from ._workflow import (
+    HistoryManager, HistoryPanel, WorkflowDefinition, WorkflowEditorDialog,
+    run_workflow_on_planes,
+)
 
 
 _APPEARANCES = ('Follow System', 'Light', 'Dark')
@@ -141,7 +183,7 @@ class _FileGroup:
 
 
 class NapariLutify(QWidget):
-    """A file browser with one active document in napari's native layer list."""
+    """Professional multichannel microscopy workstation and file browser for napari."""
 
     def __init__(self, napari_viewer: Viewer):
         super().__init__()
@@ -164,6 +206,27 @@ class NapariLutify(QWidget):
         self._file_tree_rows = None
         self._file_items = {}
         self._child_items = {}
+        self._preview_layer = None
+        self._custom_menus: list[QMenu] = []
+        self._status_readout: QLabel | None = None
+        self._magnifier: MagnifierDialog | None = None
+        self.pinned_insets: list[PinnedInset] = []
+        self._project_path: Path | None = None
+        self._project_notes: str = ''
+        self._dirty: bool = False
+        self._last_autosave_time: str | None = None
+        self._last_autosave_error: str | None = None
+        self._autosave_worker = None
+        self._autosave_cancelled = False
+        self._last_load_missing_assets: list[str] = []
+        self._partial_recovery: bool = False
+        self._trace_worker = None
+        self._trace_generation: int = 0
+        self._session_autosave_path = autosave_dir() / f'autosave_{uuid.uuid4().hex[:10]}.lutify'
+
+        self.roi_model = ROIManagerModel()
+        self.history_manager = HistoryManager()
+
         self._show_timer = QTimer(self)
         self._show_timer.setSingleShot(True)
         self._show_timer.timeout.connect(self._start)
@@ -179,28 +242,99 @@ class NapariLutify(QWidget):
         self._view_timer = QTimer(self)
         self._view_timer.setSingleShot(True)
         self._view_timer.timeout.connect(self._refresh_geometry)
+        self._hist_timer = QTimer(self)
+        self._hist_timer.setSingleShot(True)
+        self._hist_timer.timeout.connect(self._refresh_histograms)
+        self._playback_settle_timer = QTimer(self)
+        self._playback_settle_timer.setSingleShot(True)
+        self._playback_settle_timer.timeout.connect(self._on_playback_settled)
+        self._autosave_timer = QTimer(self)
+        self._autosave_timer.setInterval(60_000)
+        self._autosave_timer.timeout.connect(self._run_autosave)
 
+        self.setObjectName('napariLutifyPanel')
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setMinimumWidth(210)
         panel = QVBoxLayout(self)
-        panel.setContentsMargins(10, 8, 10, 8)
-        panel.setSpacing(5)
-        toolbar = QHBoxLayout()
-        open_button = QPushButton('Open Images…')
-        open_button.clicked.connect(self._choose_files)
-        toolbar.addWidget(open_button, 1)
-        self.appearance = QComboBox()
+        panel.setContentsMargins(12, 10, 12, 10)
+        panel.setSpacing(0)
+
+        # Top Bar (32 px tall, 6 px spacing: Open Images [stretch=1], Appearance [134px / 32px icon < 309px], Gear [32x32])
+        self._top_bar = QWidget(self)
+        self._top_bar.setFixedHeight(32)
+        self._top_bar.setMinimumWidth(0)
+        toolbar = QHBoxLayout(self._top_bar)
+        toolbar.setContentsMargins(0, 0, 0, 0)
+        toolbar.setSpacing(6)
+
+        self.open_button = QPushButton('Open Images…', self._top_bar)
+        self.open_button.setObjectName('lutifyOpenImages')
+        self.open_button.setFixedHeight(32)
+        self.open_button.setMinimumWidth(0)
+        self.open_button.setIconSize(QSize(16, 16))
+        self.open_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.open_button.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.open_button.clicked.connect(self._choose_files)
+        toolbar.addWidget(self.open_button, 1)
+
+        self.appearance = QComboBox(self._top_bar)
+        self.appearance.setObjectName('lutifyAppearanceCombo')
         self.appearance.setAccessibleName('Appearance')
         self.appearance.setToolTip('Appearance')
+        self.appearance.setFixedHeight(32)
+        self.appearance.setMinimumWidth(0)
+        self.appearance.setMaximumWidth(134)
+        self.appearance.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.appearance.setFixedWidth(134)
         self.appearance.addItems(_APPEARANCES)
         self.appearance.activated.connect(self._set_appearance)
         toolbar.addWidget(self.appearance)
-        panel.addLayout(toolbar)
-        self.measurement_tools = QWidget()
+
+        self.appearance_icon_button = QToolButton(self._top_bar)
+        self.appearance_icon_button.setObjectName('lutifyAppearanceIcon')
+        self.appearance_icon_button.setAccessibleName('Appearance')
+        self.appearance_icon_button.setToolTip('Appearance')
+        self.appearance_icon_button.setFixedSize(32, 32)
+        self.appearance_icon_button.setIconSize(QSize(18, 18))
+        self.appearance_icon_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.appearance_icon_button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.appearance_icon_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self._appearance_menu = QMenu(self.appearance_icon_button)
+        self._appearance_actions = {}
+        for idx, label in enumerate(_APPEARANCES):
+            act = self._appearance_menu.addAction(label)
+            act.setCheckable(True)
+            act.triggered.connect(lambda _c=False, i=idx: self._set_appearance(i))
+            self._appearance_actions[label] = act
+        self.appearance_icon_button.setMenu(self._appearance_menu)
+        self.appearance_icon_button.hide()
+        toolbar.addWidget(self.appearance_icon_button)
+
+        self._settings_host = QWidget(self._top_bar)
+        self._settings_host.setFixedSize(32, 32)
+        settings_layout = QHBoxLayout(self._settings_host)
+        settings_layout.setContentsMargins(0, 0, 0, 0)
+        settings_layout.setSpacing(0)
+        toolbar.addWidget(self._settings_host)
+        self._top_bar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        panel.addWidget(self._top_bar)
+
+        panel.addSpacing(8)
+        self.measurement_tools = QWidget(self)
+        self.measurement_tools.setMinimumWidth(0)
         tools_layout = QHBoxLayout(self.measurement_tools)
         tools_layout.setContentsMargins(0, 0, 0, 0)
-        tools_layout.setSpacing(3)
-        tools_layout.addStretch(1)
+        tools_layout.setSpacing(4)
         panel.addWidget(self.measurement_tools)
+
+        panel.addSpacing(8)
+        self._toolbar_separator = QFrame(self)
+        self._toolbar_separator.setObjectName('lutifyToolbarSeparator')
+        self._toolbar_separator.setFrameShape(QFrame.Shape.HLine)
+        self._toolbar_separator.setFixedHeight(1)
+        panel.addWidget(self._toolbar_separator)
+        panel.addSpacing(8)
+
         self.file_list = QTreeWidget()
         self.file_list.setAccessibleName('Open image files and child layers')
         self.file_list.setColumnCount(2)
@@ -224,12 +358,28 @@ class NapariLutify(QWidget):
         self.file_list.itemExpanded.connect(self._remember_file_expansion)
         self.file_list.itemCollapsed.connect(self._remember_file_expansion)
         panel.addWidget(self.file_list, 1)
+        panel.addSpacing(6)
 
         self.series_box = QComboBox()
         self.series_box.setToolTip('Select a series or field of view')
         self.series_box.currentIndexChanged.connect(self._select_series)
         self.series_box.hide()
         panel.addWidget(self.series_box)
+
+        # Collapsible ROI Manager (collapsed by default)
+        self.roi_manager = ROIManagerWidget(self.roi_model, self)
+        self.roi_manager.rois_changed.connect(self._on_rois_changed)
+        self.roi_manager.selection_changed.connect(self._on_roi_selection_changed)
+        self.roi_manager.measure_requested.connect(self._measure_rois)
+        self.roi_manager.plot_requested.connect(self._plot_roi_time_traces)
+        self.roi_manager.export_requested.connect(self._export_roi_measurements)
+        self.roi_manager.add_requested.connect(self._add_current_to_roi_manager)
+        self.roi_manager.boolean_requested.connect(self._open_roi_boolean_dialog)
+        self.roi_manager.convert_requested.connect(self._handle_roi_conversion)
+        self.roi_manager.set_measurements_requested.connect(self._open_set_measurements)
+        panel.addWidget(self.roi_manager)
+
+        # Collapsible Results (collapsed by default)
         self.results = MeasurementResults(self)
         self.results.jump_requested.connect(self._jump_to_result)
         self.results.profile_requested.connect(self._open_result_profile)
@@ -237,16 +387,28 @@ class NapariLutify(QWidget):
         self.results.cancel_requested.connect(self._cancel_t_range)
         panel.addWidget(self.results)
 
+        # Collapsible History (collapsed by default)
+        self.history_panel = HistoryPanel(self.history_manager, self)
+        self.history_panel.open_workflow_requested.connect(self._open_workflow_editor)
+        panel.addWidget(self.history_panel)
+
+        panel.addSpacing(6)
         actions = QHBoxLayout()
+        actions.setSpacing(6)
         self.close_file_button = QPushButton('Close File')
+        self.close_file_button.setMinimumWidth(0)
+        self.close_file_button.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.close_file_button.clicked.connect(self._close_file)
         self.close_file_button.setEnabled(False)
-        actions.addWidget(self.close_file_button)
+        actions.addWidget(self.close_file_button, 1)
         restore_button = QPushButton('Restore napari')
+        restore_button.setMinimumWidth(0)
+        restore_button.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         restore_button.clicked.connect(self._close_browser)
-        actions.addWidget(restore_button)
+        actions.addWidget(restore_button, 1)
         panel.addLayout(actions)
 
+        # Channel bar + utility actions (Compare, Magnifier, Time Trace, Fit to View)
         self.channel_bar = QWidget()
         bar_layout = QHBoxLayout(self.channel_bar)
         bar_layout.setContentsMargins(10, 4, 10, 4)
@@ -261,11 +423,39 @@ class NapariLutify(QWidget):
         scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setFixedHeight(46)
         bar_layout.addWidget(scroll, 1)
+
+        self.compare_button = QToolButton()
+        self.compare_button.setText('Compare')
+        self.compare_button.setToolTip('Compare multiple open files side-by-side (Link Views)')
+        self.compare_button.clicked.connect(self._open_link_views)
+        bar_layout.addWidget(self.compare_button)
+
+        self.magnifier_button = QToolButton()
+        self.magnifier_button.setText('Magnifier')
+        self.magnifier_button.setToolTip('Open live Magnifier & Pixel Inspector')
+        self.magnifier_button.clicked.connect(self._open_magnifier)
+        bar_layout.addWidget(self.magnifier_button)
+
+        self.trace_toggle_button = QToolButton()
+        self.trace_toggle_button.setText('Trace')
+        self.trace_toggle_button.setToolTip('Toggle Time Series Analysis panel')
+        self.trace_toggle_button.clicked.connect(self._toggle_time_trace_panel)
+        bar_layout.addWidget(self.trace_toggle_button)
+
         fit_button = QToolButton()
         fit_button.setText('Fit to View')
         fit_button.clicked.connect(self._fit)
         bar_layout.addWidget(fit_button)
         self.channel_bar.hide()
+
+        # Expandable Bottom Analysis Panel (hidden by default)
+        self.time_trace_panel = TimeTracePanel()
+        self.time_trace_panel.setMaximumHeight(280)
+        self.time_trace_panel.frame_selected.connect(self._jump_to_time_frame)
+        self.time_trace_panel.recompute_requested.connect(lambda: self._plot_roi_time_traces(self.roi_manager.selected_or_visible_ids()))
+        self.time_trace_panel.cancel_requested.connect(self._cancel_trace_extraction)
+        self.time_trace_panel.close_requested.connect(self.time_trace_panel.hide)
+        self.time_trace_panel.hide()
 
     @property
     def _scene(self):
@@ -276,6 +466,11 @@ class NapariLutify(QWidget):
     def _channel(self):
         return self._scene.channel if self._scene else None
 
+    @property
+    def _scene_key(self):
+        group = self._groups.get(self._current)
+        return (self._current, group.active_scene) if group is not None else None
+
     @contextmanager
     def _internal_change(self):
         previous = self._sync
@@ -285,9 +480,36 @@ class NapariLutify(QWidget):
         finally:
             self._sync = previous
 
+    def _mark_dirty(self):
+        if not self._dirty:
+            self._dirty = True
+            self._update_dock_title()
+
+    def _update_dock_title(self):
+        dock = self._dock()
+        if dock is not None and hasattr(dock, 'title') and hasattr(dock.title, 'title'):
+            name = self._project_path.stem if self._project_path else PLUGIN_NAME
+            star = ' *' if self._dirty and self._project_path else ''
+            dock.title.title.setText(f'{name}{star}')
+
     def showEvent(self, event):
         super().showEvent(event)
         self._show_timer.start(0)
+        self._update_responsive_toolbar()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_responsive_toolbar()
+
+    def _update_responsive_toolbar(self):
+        w = self.width()
+        if w <= 0:
+            return
+        compact_appearance = w < 309
+        self.appearance.setVisible(not compact_appearance)
+        self.appearance_icon_button.setVisible(compact_appearance)
+        if self._running and hasattr(self, '_measurements'):
+            self._measurements.reflow_toolbar(w)
 
     def hideEvent(self, event):
         super().hideEvent(event)
@@ -313,6 +535,7 @@ class NapariLutify(QWidget):
             return
         self.viewer = qt_viewer.viewer
         self._qt_viewer = qt_viewer
+        self._main_window = main_window
         self._running = True
         self._native_list = qt_viewer.dockLayerList
         self._native_list_hidden = self._native_list.isHidden()
@@ -328,7 +551,11 @@ class NapariLutify(QWidget):
         self._native_list.hide()
         self._native_controls.hide()
         self._native_controls_action.setVisible(False)
-        self.channel_controls = LutPanel()
+        self.channel_controls = LutPanel(
+            roi_mask_provider=self._active_roi_mask_for_layer,
+            dims_provider=lambda: self.viewer.dims,
+            is_playing_provider=lambda: bool(self._qt_viewer.dims.is_playing),
+        )
         self.channel_controls.copy_requested.connect(self._copy_channel_settings)
         self._editing_page = QScrollArea()
         self._editing_page.setFrameShape(QScrollArea.Shape.NoFrame)
@@ -351,6 +578,8 @@ class NapariLutify(QWidget):
         main_window.resizeDocks([dock], [325], Qt.Orientation.Horizontal)
         if canvas_layout.indexOf(self.channel_bar) < 0:
             canvas_layout.insertWidget(dimensions_index, self.channel_bar)
+        if canvas_layout.indexOf(self.time_trace_panel) < 0:
+            canvas_layout.insertWidget(canvas_layout.indexOf(qt_viewer.dims) + 1, self.time_trace_panel)
         self.viewer.canvas.grid.enabled = False
         self._montage = ChannelMontage(qt_viewer)
         self._native_scale_bar_visible = self.viewer.canvas.overlays.scale_bar.visible
@@ -361,7 +590,10 @@ class NapariLutify(QWidget):
                 self._current = key
                 self._groups[key].active_scene = series
         settings = get_plugin_settings(PLUGIN_NAME)
-        self._measurements = MeasurementOverlay(qt_viewer.canvas, self.viewer, settings.measurements, self.measurement_tools)
+        self._measurements = MeasurementOverlay(
+            qt_viewer.canvas, self.viewer, settings.measurements,
+            self.measurement_tools, settings_host=self._settings_host,
+        )
         suspended = getattr(qt_viewer, '_lutify_measurements', None)
         if suspended is not None:
             suspended.restore(self.viewer.layers, self._measurements, {
@@ -370,10 +602,23 @@ class NapariLutify(QWidget):
             del qt_viewer._lutify_measurements
         self._measurements.tile_requested.connect(self._select_channel)
         self._measurements.results_changed.connect(self._refresh_results)
+        self._measurements.cursor_hovered.connect(self._on_canvas_hover)
+        self._measurements.roi_created.connect(self._on_overlay_roi_created)
+        self._measurements.kymograph_requested.connect(self._open_kymograph)
+        self._measurements.crop_requested.connect(self._handle_crop)
+        self._measurements.brush_tool_requested.connect(self._activate_brush_mode)
+        self._measurements.eyedropper_sampled.connect(self._handle_eyedropper)
+
+        self._install_menus()
+        self._install_status_bar()
         self._appearance_settings = settings.appearance
         for emitter, callback in self._subscriptions():
             emitter.connect(callback)
         self._apply_appearance()
+        self._sync_appearance()
+        self._update_responsive_toolbar()
+        self._autosave_timer.start()
+
         target = self._membership.get(prior_active)
         if target is None and self._groups:
             key = next(iter(self._groups))
@@ -384,6 +629,115 @@ class NapariLutify(QWidget):
             self._activate(*target, capture=False)
         else:
             self._refresh_ui()
+
+    def _install_menus(self):
+        main_menu = getattr(self.viewer.window, 'main_menu', None)
+        plugins_menu = getattr(self.viewer.window, 'plugins_menu', None)
+        if main_menu is None or plugins_menu is None:
+            return
+        before = plugins_menu.menuAction()
+
+        # Project Menu
+        proj_menu = QMenu('Project', main_menu)
+        proj_menu.addAction('Open Project (.lutify)…', self.open_project_dialog)
+        proj_menu.addAction('Save Project', self.save_project_quick)
+        proj_menu.addAction('Save Project As…', self.save_project_as_dialog)
+        self._recent_menu = proj_menu.addMenu('Recent Projects')
+        self._recent_menu.aboutToShow.connect(self._populate_recent_menu)
+        proj_menu.addSeparator()
+        proj_menu.addAction('Version History…', self._open_version_history)
+        proj_menu.addAction('Project Notes…', self._open_project_notes)
+        proj_menu.addAction('Pack & Migrate Project…', self._pack_project_dialog)
+        proj_menu.addAction('Recover Auto-Saved Session…', self._open_recovery_dialog)
+        proj_menu.addSeparator()
+        proj_menu.addAction('Image Properties…', self._open_current_properties)
+        main_menu.insertMenu(before, proj_menu)
+        self._custom_menus.append(proj_menu)
+
+        # Process Menu (Section V)
+        proc_menu = QMenu('Process', main_menu)
+        adj = proc_menu.addMenu('Adjust')
+        adj.addAction('CLAHE Local Contrast…', lambda: self._open_process_dialog('clahe'))
+        flt = proc_menu.addMenu('Filters')
+        flt.addAction('Gaussian Blur…', lambda: self._open_process_dialog('gaussian'))
+        flt.addAction('Median Filter…', lambda: self._open_process_dialog('median'))
+        flt.addAction('Unsharp Mask…', lambda: self._open_process_dialog('unsharp'))
+        flt.addAction('Hot Pixel Removal…', lambda: self._open_process_dialog('hot_pixel'))
+        bg = proc_menu.addMenu('Background')
+        bg.addAction('Rolling Ball Subtraction…', lambda: self._open_process_dialog('rolling_ball'))
+        bg.addAction('ROI Background Subtraction…', lambda: self._open_process_dialog('roi_background'))
+        tr = proc_menu.addMenu('Transform')
+        tr.addAction('Rotate / Flip / Scale…', lambda: self._open_process_dialog('transform'))
+        tr.addAction('Crop Region (Activate Crop Tool)', lambda: self._measurements._choose_tool('crop', 'crop_single'))
+        tr.addAction('Batch Crop Open Files (Activate Crop Tool)', lambda: self._measurements._choose_tool('crop', 'crop_batch'))
+        math_m = proc_menu.addMenu('Math')
+        math_m.addAction('Image Calculator / Channel Ratio…', lambda: self._open_process_dialog('math'))
+        proj_m = proc_menu.addMenu('Projection')
+        proj_m.addAction('Intensity Projection (Max / Mean / Min)…', lambda: self._open_process_dialog('projection'))
+        reg = proc_menu.addMenu('Registration')
+        reg.addAction('Time-Series Drift Correction…', lambda: self._open_process_dialog('drift_correction'))
+        reg.addAction('Multi-Channel Spatial Registration…', lambda: self._open_process_dialog('channel_registration'))
+        corr = proc_menu.addMenu('Correction')
+        corr.addAction('Photobleaching Correction…', lambda: self._open_process_dialog('photobleaching'))
+        corr.addAction('Flat-Field Illumination Correction…', lambda: self._open_process_dialog('flatfield'))
+        deconv = proc_menu.addMenu('Deconvolution')
+        deconv.addAction('Richardson–Lucy Deconvolution…', lambda: self._open_process_dialog('deconvolution'))
+        seg = proc_menu.addMenu('Segmentation')
+        seg.addAction('Threshold & Watershed…', self._open_threshold_dialog)
+        seg.addAction('Analyze Particles…', self._open_analyze_particles)
+        seg.addAction('Model Segmentation (Cellpose / StarDist / SAM / Custom)…', self._open_model_segmentation)
+        proc_menu.addSeparator()
+        proc_menu.addAction('Workflow Editor & Batch Process…', lambda: self._open_workflow_editor(None))
+        main_menu.insertMenu(before, proc_menu)
+        self._custom_menus.append(proc_menu)
+
+        # Analyze Menu
+        ana_menu = QMenu('Analyze', main_menu)
+        ana_menu.addAction('Time Trace & Peak Analysis', self._toggle_time_trace_panel)
+        ana_menu.addAction('Kymograph (Activate Line Tool)', lambda: self._measurements._choose_tool('line', 'kymograph'))
+        ana_menu.addAction('Colocalization Analysis…', self._open_colocalization)
+        ana_menu.addSeparator()
+        ana_menu.addAction('Link Views (Multi-File Comparison)…', self._open_link_views)
+        ana_menu.addAction('Magnifier & Pixel Inspector', self._open_magnifier)
+        ana_menu.addSeparator()
+        ana_menu.addAction('Set Measurements…', self._open_set_measurements)
+        ana_menu.addAction('Measure ROIs', lambda: self._measure_rois(self.roi_manager.selected_or_visible_ids()))
+        main_menu.insertMenu(before, ana_menu)
+        self._custom_menus.append(ana_menu)
+
+        # Export Menu
+        exp_menu = QMenu('Export', main_menu)
+        exp_menu.addAction('Publication Figure (PNG / TIFF / PDF / SVG)…', self._open_figure_export)
+        exp_menu.addAction('Calibrated OME-TIFF…', self._export_current_ome_tiff)
+        exp_menu.addAction('Time-Series Video (MP4 / GIF)…', self._open_video_export)
+        exp_menu.addSeparator()
+        exp_menu.addAction('ROI Measurements (CSV / XLSX)…', lambda: self._export_roi_measurements(self.roi_manager.selected_or_visible_ids()))
+        main_menu.insertMenu(before, exp_menu)
+        self._custom_menus.append(exp_menu)
+
+    def _remove_menus(self):
+        main_menu = getattr(self.viewer.window, 'main_menu', None)
+        if main_menu is not None:
+            for menu in self._custom_menus:
+                main_menu.removeAction(menu.menuAction())
+                menu.deleteLater()
+        self._custom_menus.clear()
+
+    def _install_status_bar(self):
+        sb = self._main_window.statusBar() if hasattr(self, '_main_window') and self._main_window else None
+        if sb is None:
+            return
+        self._status_readout = QLabel('Ready')
+        self._status_readout.setStyleSheet('padding: 0 8px; font-family: monospace;')
+        sb.addPermanentWidget(self._status_readout)
+
+    def _remove_status_bar(self):
+        if self._status_readout is not None:
+            sb = self._main_window.statusBar() if hasattr(self, '_main_window') and self._main_window else None
+            if sb is not None:
+                sb.removeWidget(self._status_readout)
+            self._status_readout.deleteLater()
+            self._status_readout = None
 
     def _subscriptions(self):
         events = self.viewer.layers.events
@@ -398,6 +752,8 @@ class NapariLutify(QWidget):
             (self._appearance_settings.events.mode, self._apply_appearance),
             (self.viewer.dims.events.order, self._geometry_changed),
             (self.viewer.dims.events.ndisplay, self._geometry_changed),
+            (self.viewer.dims.events.current_step, self._on_dims_step_changed),
+            (self.viewer.scene.camera.events.zoom, self._update_zoom_status),
             (self.viewer.canvas.grid.events.enabled, self._grid_changed),
         )
 
@@ -408,6 +764,1180 @@ class NapariLutify(QWidget):
             (layer.events.blending, self._blending_changed),
             (layer.events.name, self._name_changed),
         )
+
+    def _current_t_z(self) -> tuple[int | None, int | None]:
+        scene = self._scene
+        if scene is None or not scene.images:
+            return None, None
+        ref = scene.images[0]
+        dims = self.viewer.dims
+        offset = dims.ndim - ref.ndim
+        t_ax = _axis_index(ref, ('t', 'time'))
+        z_ax = _axis_index(ref, ('z', 'depth'))
+        t_val = int(dims.current_step[t_ax + offset]) if (t_ax is not None and 0 <= t_ax + offset < dims.ndim) else None
+        z_val = int(dims.current_step[z_ax + offset]) if (z_ax is not None and 0 <= z_ax + offset < dims.ndim) else None
+        return t_val, z_val
+
+    def _on_dims_step_changed(self, event=None):
+        if not self._running or self._sync:
+            return
+        # ChannelControls coalesces slice updates via layer.events.set_data so stepping
+        # never triggers duplicate histogram computations; only schedule a final-frame
+        # exact settle check while playback is active.
+        if hasattr(self, '_qt_viewer') and self._qt_viewer.dims.is_playing:
+            self._playback_settle_timer.start(160)
+        t_val, _ = self._current_t_z()
+        if t_val is not None and self.time_trace_panel.isVisible():
+            self.time_trace_panel.set_current_frame(t_val)
+
+    def _on_playback_settled(self):
+        if not self._running or not hasattr(self, '_qt_viewer'):
+            return
+        if self._qt_viewer.dims.is_playing:
+            self._playback_settle_timer.start(160)
+            return
+        if hasattr(self, 'channel_controls'):
+            self.channel_controls.refresh_histograms()
+
+    def _refresh_histograms(self):
+        if self._running and hasattr(self, 'channel_controls'):
+            self.channel_controls.refresh_histograms()
+
+    def _update_zoom_status(self, event=None):
+        if self._status_readout is None or not self._running:
+            return
+        zoom_pct = int(round(self.viewer.scene.camera.zoom * 100.0))
+        cur = self._status_readout.text()
+        if 'Zoom:' in cur:
+            prefix = cur.split('Zoom:')[0].rstrip()
+            self._status_readout.setText(f'{prefix}   Zoom: {zoom_pct}%')
+        else:
+            self._status_readout.setText(f'Zoom: {zoom_pct}%')
+
+    def _map_world_yx_to_layer_yx(self, layer, world_yx, fallback_yx: tuple[float, float]) -> tuple[int, int]:
+        """Map 2D world coordinates back to a specific channel's spatial pixel indices."""
+        try:
+            dims = self.viewer.dims
+            disp = dims.displayed[-2:]
+            world_pt = list(dims.point)
+            if len(world_pt) >= max(disp) + 1:
+                world_pt[disp[0]] = float(world_yx[0])
+                world_pt[disp[1]] = float(world_yx[1])
+                offset = dims.ndim - layer.ndim
+                if offset >= 0:
+                    local_world = world_pt[offset:]
+                    local_data = layer.world_to_data(local_world)
+                    ax_y = disp[0] - offset
+                    ax_x = disp[1] - offset
+                    if 0 <= ax_y < len(local_data) and 0 <= ax_x < len(local_data):
+                        return int(round(float(local_data[ax_y]))), int(round(float(local_data[ax_x])))
+        except Exception:
+            pass
+        return int(round(fallback_yx[0])), int(round(fallback_yx[1]))
+
+    def _on_canvas_hover(self, _tile_key, data_yx, world_yx):
+        scene = self._scene
+        if not self._running or scene is None or not scene.images:
+            return
+        y, x = float(data_yx[0]), float(data_yx[1])
+        t_val, z_val = self._current_t_z()
+        dims = self.viewer.dims
+        if self._magnifier is not None and self._magnifier.isVisible():
+            self._magnifier.update_from_layers(y, x, scene.images, t_index=t_val, z_index=z_val, dims=dims)
+        if self._status_readout is not None:
+            py_um, px_um = _layer_pixel_size_um(scene.images[0])
+            if py_um and px_um:
+                pos_str = f'X: {x * px_um:.1f} µm   Y: {y * py_um:.1f} µm'
+            else:
+                pos_str = f'X: {x:.1f} px   Y: {y:.1f} px'
+            ch_parts = []
+            for img in scene.images[:4]:
+                plane = extract_2d_plane(img, t_index=t_val, z_index=z_val, dims=dims)
+                if img.rgb and plane.ndim == 3:
+                    plane = plane[..., :3].mean(axis=-1)
+                iy, ix = self._map_world_yx_to_layer_yx(img, world_yx, (y, x))
+                if 0 <= iy < plane.shape[0] and 0 <= ix < plane.shape[1]:
+                    ch_parts.append(f'{channel_presentation(img)[0]}: {float(plane[iy, ix]):.4g}')
+            zoom_pct = int(round(self.viewer.scene.camera.zoom * 100.0))
+            self._status_readout.setText('   '.join([pos_str, *ch_parts, f'Zoom: {zoom_pct}%']))
+
+    def _active_roi_mask_for_layer(self, layer):
+        """Provide active ROI boolean mask + revision key for ContrastPlot 'ROI' histogram scope."""
+        scene_key = self._scene_key
+        if scene_key is None:
+            return None, None
+        sel_ids = self.roi_manager.selected_ids()
+        roi = self.roi_model.get(sel_ids[0]) if sel_ids else None
+        if roi is None:
+            rois = self.roi_model.rois_for_scene(scene_key)
+            roi = next((r for r in rois if r.visible), None)
+        if roi is None:
+            return None, None
+        t_val, z_val = self._current_t_z()
+        plane = extract_2d_plane(layer, t_index=t_val, z_index=z_val, dims=self.viewer.dims)
+        return roi.to_mask(plane.shape[:2]), (roi.roi_id, id(roi.points), id(roi.mask))
+
+    # -----------------------------------------------------------------------
+    # Display Tools: Properties, Link Views, Magnifier
+    # -----------------------------------------------------------------------
+
+    def _open_properties_for_group(self, key):
+        group = self._groups.get(key)
+        if group is None or group.scene is None or not group.scene.images:
+            return
+        dlg = ImagePropertiesDialog(group.name, group.scene.images, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._mark_dirty()
+            self._refresh_ui()
+            self._apply_view(fit=False, keep_camera=True)
+
+    def _open_current_properties(self):
+        if self._current is not None:
+            self._open_properties_for_group(self._current)
+
+    def _open_link_views(self):
+        selected_keys = []
+        for item in self.file_list.selectedItems():
+            root = item.parent() or item
+            k = root.data(0, Qt.ItemDataRole.UserRole)
+            if k in self._groups and k not in selected_keys:
+                selected_keys.append(k)
+        if len(selected_keys) < 2:
+            selected_keys = list(self._groups.keys())[:4]
+        entries = [
+            (self._groups[k].name, self._groups[k].scene.images)
+            for k in selected_keys
+            if self._groups[k].scene is not None and self._groups[k].scene.images
+        ]
+        if len(entries) < 2:
+            QMessageBox.information(self, 'Link Views', 'Open at least two image files (or Ctrl-select files) to compare.')
+            return
+        dlg = LinkViewsDialog(entries, parent=self)
+        dlg.exec()
+        self._refresh_histograms()
+
+    def _open_magnifier(self):
+        if self._magnifier is None:
+            self._magnifier = MagnifierDialog(parent=self)
+            self._magnifier.pin_added.connect(self._on_inset_pinned)
+            self._magnifier.pins_changed.connect(self._sync_pinned_insets)
+        self._magnifier.show()
+        self._magnifier.raise_()
+
+    def _on_inset_pinned(self, inset: PinnedInset):
+        self._sync_pinned_insets()
+        self._mark_dirty()
+
+    def _sync_pinned_insets(self):
+        if self._magnifier is not None:
+            self.pinned_insets = list(self._magnifier.pinned_insets)
+
+    # -----------------------------------------------------------------------
+    # ROI Manager, Conversions, Boolean Ops, Measurements
+    # -----------------------------------------------------------------------
+
+    def _sync_roi_overlays(self):
+        if not self._running or not hasattr(self, '_measurements'):
+            return
+        scene_key = self._scene_key
+        if scene_key is None:
+            self._measurements.set_roi_overlays([])
+            return
+        sel = set(self.roi_manager.selected_ids())
+        overlays = [
+            (r.display_contours(), r.name, r.color, r.roi_id in sel)
+            for r in self.roi_model.rois_for_scene(scene_key)
+            if r.visible
+        ]
+        self._measurements.set_roi_overlays(overlays)
+
+    def _on_rois_changed(self):
+        self._invalidate_trace_worker()
+        self._mark_dirty()
+        self._sync_roi_overlays()
+        self._refresh_histograms()
+
+    def _on_roi_selection_changed(self, _ids):
+        self._sync_roi_overlays()
+        self._refresh_histograms()
+
+    def _on_overlay_roi_created(self, payload: dict):
+        scene_key = self._scene_key
+        if scene_key is None:
+            return
+        count = len(self.roi_model.rois_for_scene(scene_key)) + 1
+        mode = payload.get('mode', 'roi')
+        prefix = 'Wand' if 'wand' in mode else ('Rect' if 'rect' in mode or mode == 'square' else ('Ellipse' if 'ellipse' in mode or 'circle' in mode else 'ROI'))
+        self.roi_model.add_roi(
+            name=f'{prefix} {count:02d}',
+            group='Whole Cell',
+            geometry_type=payload['geometry_type'],
+            points=payload.get('points'),
+            mask=payload.get('mask'),
+            image_shape=payload.get('image_shape'),
+            scene_key=scene_key,
+        )
+        self.roi_manager.refresh()
+        self._on_rois_changed()
+
+    def _add_current_to_roi_manager(self):
+        scene = self._scene
+        scene_key = self._scene_key
+        if scene is None or scene_key is None or not scene.images:
+            return
+        active = self.viewer.layers.selection.active
+        shape = extract_2d_plane(scene.images[0]).shape[:2]
+        if isinstance(active, Shapes) and len(active.data):
+            shapes_data_to_rois(active, self.roi_model, scene_key=scene_key, image_shape=shape)
+        elif isinstance(active, Labels):
+            t_val, z_val = self._current_t_z()
+            plane = extract_2d_plane(active, t_index=t_val, z_index=z_val)
+            labels_array_to_rois(plane, self.roi_model, scene_key=scene_key)
+        elif self._measurements.selected_trace is not None:
+            tr = self._measurements.selected_trace
+            self.roi_model.add_roi(
+                name=f'ROI {len(self.roi_model.rois_for_scene(scene_key)) + 1:02d}',
+                geometry_type='polygon' if len(tr.points) >= 3 else 'line',
+                points=tr.points,
+                mask=tr.mask,
+                image_shape=shape,
+                scene_key=scene_key,
+            )
+        else:
+            QMessageBox.information(self, 'Add ROI', 'Draw a region with Lasso / Rectangle / Ellipse / Magic Wand, or select a Shapes or Labels layer first.')
+            return
+        self.roi_manager.refresh()
+        self._on_rois_changed()
+
+    def _open_roi_boolean_dialog(self, op: str, selected_ids: list[str]):
+        scene = self._scene
+        scene_key = self._scene_key
+        if scene is None or not scene.images:
+            return
+        rois = self.roi_model.rois_for_scene(scene_key)
+        if not rois:
+            QMessageBox.information(self, 'ROI Boolean Operation', 'Create at least one ROI first.')
+            return
+        dlg = ROIBooleanDialog(rois, selected_ids, op=op, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            p = dlg.parameters()
+            shape = extract_2d_plane(scene.images[0]).shape[:2]
+            py_um, px_um = _layer_pixel_size_um(scene.images[0])
+            self.roi_model.create_derived_roi(
+                p['op'], p['source_ids'], shape,
+                name=p['name'], group=p['group'],
+                distance=p['distance'], unit=p['unit'],
+                pixel_size_um=(py_um, px_um), scene_key=scene_key,
+            )
+            self.roi_manager.refresh()
+            self._on_rois_changed()
+
+    def _handle_roi_conversion(self, action: str, ids: list[str]):
+        scene = self._scene
+        scene_key = self._scene_key
+        if scene is None or not scene.images:
+            return
+        ref = scene.images[0]
+        t_val, z_val = self._current_t_z()
+        shape = extract_2d_plane(ref, t_index=t_val, z_index=z_val).shape[:2]
+        if action == 'from_shapes':
+            active = next((l for l in ([self.viewer.layers.selection.active, *scene.annotations]) if isinstance(l, Shapes)), None)
+            if active is None:
+                QMessageBox.information(self, 'Import Shapes', 'No Shapes layer found in this file.')
+                return
+            shapes_data_to_rois(active, self.roi_model, scene_key=scene_key, image_shape=shape)
+            self.roi_manager.refresh()
+            self._on_rois_changed()
+        elif action == 'from_labels':
+            active = next((l for l in ([self.viewer.layers.selection.active, *scene.annotations]) if isinstance(l, Labels)), None)
+            if active is None:
+                QMessageBox.information(self, 'Import Labels', 'No Labels layer found in this file.')
+                return
+            plane = extract_2d_plane(active, t_index=t_val, z_index=z_val)
+            labels_array_to_rois(plane, self.roi_model, scene_key=scene_key)
+            self.roi_manager.refresh()
+            self._on_rois_changed()
+        elif action == 'to_shapes':
+            rois = [self.roi_model.get(rid) for rid in ids if self.roi_model.get(rid) is not None]
+            polys = [c for r in rois for c in r.display_contours() if len(c) >= 3]
+            if not polys:
+                return
+            self.viewer.add_shapes(polys, shape_type='polygon', name='ROIs Shapes',
+                                   scale=ref.scale[-2:], units=ref.units[-2:])
+        elif action == 'to_labels':
+            rois = [self.roi_model.get(rid) for rid in ids if self.roi_model.get(rid) is not None]
+            if not rois:
+                return
+            lbl = rois_to_labels_array(rois, shape)
+            self.viewer.add_labels(lbl, name='ROIs Labels', scale=ref.scale[-2:], units=ref.units[-2:])
+        elif action == 'copy_cross_file':
+            others = [(k, g) for k, g in self._groups.items() if k != self._current]
+            if not others or not ids:
+                QMessageBox.information(self, 'Copy ROIs', 'Open another file and select at least one ROI.')
+                return
+            names = [g.name for _, g in others]
+            chosen, ok = QInputDialog.getItem(self, 'Copy ROIs to File', 'Target file:', names, 0, False)
+            if ok:
+                t_key, t_group = others[names.index(chosen)]
+                self.roi_model.duplicate_rois(ids, target_scene_key=(t_key, t_group.active_scene))
+                self._mark_dirty()
+
+    def _open_set_measurements(self):
+        dlg = SetMeasurementsDialog(self.roi_model.config, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.roi_model.config = dlg.get_config()
+
+    def _collect_roi_measurements(self, ids: list[str]) -> list[dict]:
+        scene = self._scene
+        if scene is None or not scene.images:
+            return []
+        t_val, z_val = self._current_t_z()
+        planes = [(channel_presentation(l)[0], extract_2d_plane(l, t_index=t_val, z_index=z_val)) for l in scene.images]
+        py_um, px_um = _layer_pixel_size_um(scene.images[0])
+        rows = []
+        for rid in ids:
+            roi = self.roi_model.get(rid)
+            if roi is not None:
+                rows.extend(measure_roi_on_planes(roi, planes, pixel_size_um=(py_um, px_um), config=self.roi_model.config))
+        return rows
+
+    def _measure_rois(self, ids: list[str]):
+        rows = self._collect_roi_measurements(ids)
+        if not rows:
+            QMessageBox.information(self, 'Measure ROIs', 'No ROIs available to measure.')
+            return
+        self.history_manager.record('measure', f'Measure {len(ids)} ROI(s)', {})
+        self.history_panel.refresh()
+        dlg = ROIMeasurementTableDialog(rows, parent=self)
+        dlg.exec()
+
+    def _export_roi_measurements(self, ids: list[str]):
+        rows = self._collect_roi_measurements(ids)
+        if not rows:
+            QMessageBox.information(self, 'Export ROIs', 'No ROIs available to export.')
+            return
+        path, _ = QFileDialog.getSaveFileName(self, 'Export ROI Measurements', 'roi_measurements.xlsx',
+                                              'Excel Workbook (*.xlsx);;CSV File (*.csv)')
+        if path:
+            export_measurement_rows(path, rows)
+
+    # -----------------------------------------------------------------------
+    # Toolbar Extras: Brush, Crop, Eyedropper, Kymograph
+    # -----------------------------------------------------------------------
+
+    def _activate_brush_mode(self, napari_mode: str):
+        scene = self._scene
+        if scene is None or not scene.images:
+            return
+        labels = next((l for l in ([self.viewer.layers.selection.active, *scene.annotations]) if isinstance(l, Labels)), None)
+        if labels is None:
+            self._create_child(self._current, 'Labels')
+            labels = self.viewer.layers.selection.active
+        if isinstance(labels, Labels):
+            self.viewer.layers.selection.active = labels
+            labels.mode = napari_mode
+
+    def _handle_crop(self, bounds_yx: tuple[int, int, int, int], is_batch: bool):
+        targets = list(self._groups.values()) if is_batch else ([self._groups[self._current]] if self._current in self._groups else [])
+        created = 0
+        for group in targets:
+            scene = group.scene
+            if scene is None or not scene.images:
+                continue
+            for img in scene.images:
+                raw_data = img.data[0] if img.multiscale else img.data
+                # Slice Dask/lazy arrays BEFORE compute so untouched tiles are never read
+                cropped = slice_crop_lazy(raw_data, bounds_yx)
+                geom = cropped_layer_geometry(img, bounds_yx)
+                cname = channel_presentation(img)[0]
+                self._add_processed_child_layer(
+                    img, cropped, f'{cname} - Cropped',
+                    build_history_entry('transform', cname, {'mode': 'crop', 'crop_bounds': list(bounds_yx)}, 'px', 'stack'),
+                    target_group=group,
+                    geometry=geom,
+                )
+                created += 1
+        if created:
+            self.history_manager.record('transform', 'Batch Crop' if is_batch else 'Crop', {'mode': 'crop', 'bounds': list(bounds_yx)})
+            self.history_panel.refresh()
+
+    def _handle_eyedropper(self, measured, point_yx, mode: str):
+        scene = self._scene
+        if scene is None or not scene.images:
+            return
+        t_val, z_val = self._current_t_z()
+        dims = self.viewer.dims
+        iy, ix = int(round(point_yx[0])), int(round(point_yx[1]))
+        parts = [f'({ix}, {iy})']
+        for img in scene.images:
+            plane = extract_2d_plane(img, t_index=t_val, z_index=z_val, dims=dims)
+            if img.rgb and plane.ndim == 3:
+                plane = plane[..., :3].mean(axis=-1)
+            h, w = plane.shape[:2]
+            if 0 <= iy < h and 0 <= ix < w:
+                if mode == 'eye_local_mean':
+                    sub = plane[max(0, iy - 2):min(h, iy + 3), max(0, ix - 2):min(w, ix + 3)].astype(np.float64)
+                    val = float(np.nanmean(sub))
+                    parts.append(f'{channel_presentation(img)[0]} mean(5×5): {val:.5g}')
+                else:
+                    parts.append(f'{channel_presentation(img)[0]}: {float(plane[iy, ix]):.5g}')
+        msg = '  |  '.join(parts)
+        self.viewer.status = msg
+        if self._magnifier is not None and self._magnifier.isVisible():
+            self._magnifier.update_from_layers(point_yx[0], point_yx[1], scene.images, t_index=t_val, z_index=z_val, force=True, dims=dims)
+
+    # -----------------------------------------------------------------------
+    # Time Series Analysis & Kymograph (Section IV)
+    # -----------------------------------------------------------------------
+
+    def _invalidate_trace_worker(self):
+        """Increment generation and cancel any in-flight trace extraction so stale results are discarded."""
+        self._trace_generation += 1
+        worker = self._trace_worker
+        if worker is not None:
+            try:
+                worker.quit()
+            except Exception:
+                pass
+            self._trace_worker = None
+        if hasattr(self, 'time_trace_panel'):
+            self.time_trace_panel.set_loading(False, '')
+
+    def _cancel_trace_extraction(self):
+        self._invalidate_trace_worker()
+        self.time_trace_panel.set_loading(False, 'Trace extraction cancelled.')
+
+    def _toggle_time_trace_panel(self):
+        if self.time_trace_panel.isVisible():
+            self.time_trace_panel.hide()
+        else:
+            ids = self.roi_manager.selected_or_visible_ids()
+            if ids:
+                self._plot_roi_time_traces(ids)
+            else:
+                self.time_trace_panel.show()
+
+    def _plot_roi_time_traces(self, ids: list[str], *, synchronous: bool = False):
+        scene = self._scene
+        if scene is None or not scene.images:
+            return
+        rois = [self.roi_model.get(rid) for rid in ids if self.roi_model.get(rid) is not None]
+        if not rois:
+            QMessageBox.information(self, 'Time Trace', 'Add or select at least one ROI in ROI Manager first.')
+            return
+        self._invalidate_trace_worker()
+        gen = self._trace_generation
+        _, z_val = self._current_t_z()
+        plan = build_trace_extraction_plan(scene.images, rois, z_index=z_val, dims=self.viewer.dims)
+        if synchronous or len(plan['frames']) <= 2:
+            data = extract_multi_roi_traces(scene.images, rois, z_index=z_val, dims=self.viewer.dims)
+            self._apply_trace_result(gen, data)
+            return
+
+        worker = create_worker(iter_multi_roi_traces_from_plan, plan, _start_thread=False, _ignore_errors=True)
+        self._trace_worker = worker
+        worker.yielded.connect(lambda prog, g=gen: self._on_trace_progress(g, prog))
+        worker.returned.connect(lambda data, g=gen: self._apply_trace_result(g, data))
+        worker.errored.connect(lambda err, g=gen: self._on_trace_error(g, err))
+        worker.aborted.connect(lambda g=gen: self._on_trace_aborted(g))
+        worker.finished.connect(lambda w=worker: self._on_trace_finished(w))
+        self.time_trace_panel.set_loading(True, f'Extracting traces: 0/{len(plan["frames"])} frames…')
+        self.time_trace_panel.show()
+        worker.start()
+
+    def _on_trace_progress(self, gen: int, prog):
+        if self._running and gen == self._trace_generation:
+            done, total = prog
+            self.time_trace_panel.set_loading(True, f'Extracting traces: {done}/{total} frames…')
+
+    def _apply_trace_result(self, gen: int, data: dict):
+        if not self._running or gen != self._trace_generation:
+            return
+        self.time_trace_panel.set_loading(False, '')
+        self.time_trace_panel.load_traces(data)
+        t_val, _ = self._current_t_z()
+        if t_val is not None:
+            self.time_trace_panel.set_current_frame(t_val)
+        self.time_trace_panel.show()
+
+    def _on_trace_error(self, gen: int, error):
+        if self._running and gen == self._trace_generation:
+            self.time_trace_panel.set_loading(False, f'Trace extraction failed: {error}')
+
+    def _on_trace_aborted(self, gen: int):
+        if self._running and gen == self._trace_generation:
+            self.time_trace_panel.set_loading(False, 'Trace extraction cancelled.')
+
+    def _on_trace_finished(self, worker):
+        if self._trace_worker is worker:
+            self._trace_worker = None
+
+    def _jump_to_time_frame(self, frame: int):
+        scene = self._scene
+        if scene is None or not scene.images:
+            return
+        ref = scene.images[0]
+        t_ax = _axis_index(ref, ('t', 'time'))
+        if t_ax is None:
+            return
+        offset = self.viewer.dims.ndim - ref.ndim
+        ax = t_ax + offset
+        if 0 <= ax < self.viewer.dims.ndim:
+            step = max(0, min(int(frame), self.viewer.dims.nsteps[ax] - 1))
+            self.viewer.dims.set_current_step(ax, step)
+
+    def _open_kymograph(self, _measured, points_yx: np.ndarray):
+        scene = self._scene
+        if scene is None or not scene.images:
+            return
+        _, z_val = self._current_t_z()
+        try:
+            kymo = compute_kymograph(scene.images, points_yx, z_index=z_val)
+        except Exception as exc:
+            QMessageBox.warning(self, 'Kymograph Failed', str(exc))
+            return
+        dlg = KymographDialog(kymo, parent=self)
+        dlg.exec()
+
+    # -----------------------------------------------------------------------
+    # Live Preview Overlay Helper (Process / Threshold / Colocalization)
+    # -----------------------------------------------------------------------
+
+    def _show_live_preview(self, ref_layer: Image, data_2d: np.ndarray, *, colormap='gray', opacity: float = 0.85):
+        self._clear_live_preview()
+        with self._internal_change():
+            self._preview_layer = self.viewer.add_image(
+                data_2d, name='[Lutify Preview]', colormap=colormap, opacity=opacity,
+                scale=ref_layer.scale[-2:], units=ref_layer.units[-2:],
+                blending='translucent',
+            )
+
+    def _clear_live_preview(self):
+        if self._preview_layer is not None:
+            with self._internal_change():
+                if self._preview_layer in self.viewer.layers:
+                    self.viewer.layers.remove(self._preview_layer)
+            self._preview_layer = None
+
+    # -----------------------------------------------------------------------
+    # Process, Segmentation, and Colocalization (Sections V, VI, VII)
+    # -----------------------------------------------------------------------
+
+    def _add_processed_child_layer(self, source_layer: Image, data: np.ndarray, name: str,
+                                   history_entry: dict, *, target_group=None,
+                                   geometry: dict | None = None,
+                                   source_frame_indices: dict | None = None):
+        group = target_group or self._groups.get(self._current)
+        if group is None or group.scene is None:
+            return None
+        prior_hist = list(lutify_metadata(source_layer.metadata, 'processing_history') or [])
+        prior_hist.append(history_entry)
+        geom = geometry or derived_layer_geometry(source_layer, data.ndim)
+        scale = geom.get('scale', source_layer.scale[-data.ndim:])
+        units = geom.get('units', source_layer.units[-data.ndim:])
+        axes = geom.get('axis_labels', source_layer.axis_labels[-data.ndim:])
+        translate = geom.get('translate')
+        affine = geom.get('affine')
+        meta = {
+            'napari_lutify_child_image': True,
+            'napari_lutify_document_path': group.path,
+            'napari_lutify_document_scene': group.active_scene,
+            'napari_lutify_processing_history': prior_hist,
+            'napari_lutify_source_layer_name': source_layer.name,
+        }
+        if source_frame_indices:
+            meta['napari_lutify_source_frame_indices'] = dict(source_frame_indices)
+        kwargs = {
+            'name': name,
+            'colormap': source_layer.colormap,
+            'scale': scale,
+            'units': units,
+            'axis_labels': axes,
+            'metadata': meta,
+        }
+        if translate is not None and len(translate) == data.ndim:
+            kwargs['translate'] = translate
+        if affine is not None and getattr(affine, 'shape', None) == (data.ndim + 1, data.ndim + 1):
+            kwargs['affine'] = affine
+        if group is self._groups.get(self._current):
+            layer = self.viewer.add_image(data, **kwargs)
+            group.expanded = True
+            self._mark_dirty()
+            return layer
+        layer = Layer.create(data, kwargs, 'image')
+        self._register(layer)
+        self._mark_dirty()
+        return layer
+
+    def _current_non_spatial_indices(self, layer) -> dict[str, int]:
+        """Snapshot exact T/Z/P indices of the currently displayed slice for single-frame provenance."""
+        dims = self.viewer.dims
+        offset = dims.ndim - layer.ndim
+        n_non_spatial = max(0, layer.ndim - (3 if getattr(layer, 'rgb', False) else 2))
+        out = {}
+        labels = tuple(getattr(layer, 'axis_labels', ()))
+        for ax in range(n_non_spatial):
+            lbl = str(labels[ax]) if ax < len(labels) else f'axis_{ax}'
+            d_ax = ax + offset
+            step = int(dims.current_step[d_ax]) if 0 <= d_ax < len(dims.current_step) else 0
+            out[lbl] = step
+        return out
+
+    def _open_process_dialog(self, op_key: str, *, initial_params: dict | None = None):
+        scene = self._scene
+        if scene is None or not scene.images:
+            QMessageBox.information(self, 'Process', 'Open an image first.')
+            return
+        t_val, z_val = self._current_t_z()
+        roi_mask, _ = self._active_roi_mask_for_layer(scene.images[0])
+        dlg = ProcessDialog(
+            op_key, scene.images, roi_mask=roi_mask, initial_params=initial_params,
+            current_t=t_val, current_z=z_val, parent=self,
+        )
+        dlg.preview_requested.connect(lambda src, arr: self._show_live_preview(src, arr, colormap=src.colormap, opacity=0.9))
+        dlg.preview_cleared.connect(self._clear_live_preview)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        cfg = dlg.get_settings()
+        src = cfg['source_layer']
+        sec = cfg['secondary_layer']
+        if src is None:
+            return
+        try:
+            py_um, _ = _layer_pixel_size_um(src)
+            src_raw = src.data[0] if src.multiscale else src.data
+            src_shape = tuple(int(s) for s in src_raw.shape)
+            source_frame_indices = None
+            if cfg['scope'] == 'frame':
+                source_frame_indices = self._current_non_spatial_indices(src)
+                arr_in = extract_2d_plane(src, t_index=t_val, z_index=z_val, dims=self.viewer.dims)
+                sec_in = extract_2d_plane(sec, t_index=t_val, z_index=z_val, dims=self.viewer.dims) if sec is not None else None
+            else:
+                arr_in = np.asarray(src_raw)
+                sec_in = np.asarray(sec.data[0] if sec.multiscale else sec.data) if sec is not None else None
+            exec_params = dict(cfg['params'])
+            if cfg.get('axis') is not None:
+                exec_params['axis'] = int(cfg['axis'])
+            res, extra = execute_process_operation(
+                op_key, arr_in, exec_params,
+                units=cfg['units'], pixel_size_um=py_um,
+                secondary_data=sec_in, roi_mask=roi_mask,
+            )
+            if cfg['scope'] == 'roi' and roi_mask is not None:
+                # Preserve pixels outside ROI
+                base = arr_in.copy()
+                base[..., roi_mask] = res[..., roi_mask]
+                res = base
+        except Exception as exc:
+            QMessageBox.warning(self, 'Processing Failed', str(exc))
+            return
+
+        ch_name = channel_presentation(src)[0]
+        if source_frame_indices:
+            extra = dict(extra or {})
+            extra['source_frame_indices'] = source_frame_indices
+        hist = build_history_entry(op_key, ch_name, exec_params, cfg['units'], cfg['scope'], extra)
+
+        # Protect raw source channels AND forbid in-place overwrites whenever ndim or shape changes.
+        must_create_new = (
+            bool(cfg['create_new'])
+            or _is_image_channel(src)
+            or res.ndim != src.ndim
+            or tuple(int(s) for s in res.shape) != src_shape
+        )
+        if must_create_new:
+            suffix = PROCESS_SPECS[op_key]['suffix']
+            dropped_axis = int(cfg['axis']) if (op_key == 'projection' and cfg.get('axis') is not None) else None
+            geom = derived_layer_geometry(src, res.ndim, dropped_axis=dropped_axis)
+            self._add_processed_child_layer(
+                src, res, f'{ch_name} - {suffix}', hist,
+                geometry=geom,
+                source_frame_indices=source_frame_indices,
+            )
+        else:
+            src.data = res
+            invalidate_layer_planes(src)
+            self._mark_dirty()
+        self.history_manager.record(op_key, PROCESS_SPECS[op_key]['title'], exec_params, channel=ch_name, units=cfg['units'])
+        self.history_panel.refresh()
+
+    def _open_threshold_dialog(self):
+        scene = self._scene
+        if scene is None or not scene.images:
+            QMessageBox.information(self, 'Threshold', 'Open an image first.')
+            return
+        t_val, z_val = self._current_t_z()
+        dlg = ThresholdDialog(scene.images, current_t=t_val, current_z=z_val, parent=self)
+        red_mask_cmap = Colormap([[0, 0, 0, 0], [1, 0.15, 0.15, 0.55]], name='lutify_red_mask')
+        dlg.preview_updated.connect(lambda src, mask: self._show_live_preview(src, mask, colormap=red_mask_cmap, opacity=0.75))
+        dlg.preview_cleared.connect(self._clear_live_preview)
+        dlg.labels_requested.connect(self._create_segmented_labels)
+        dlg.exec()
+
+    def _create_segmented_labels(self, source_layer, labels_arr: np.ndarray, name: str, add_to_rois: bool):
+        ndim_diff = source_layer.ndim - labels_arr.ndim
+        scale = source_layer.scale[ndim_diff:] if ndim_diff >= 0 else source_layer.scale
+        units = source_layer.units[ndim_diff:] if ndim_diff >= 0 else source_layer.units
+        self.viewer.add_labels(labels_arr, name=name, scale=scale, units=units)
+        if add_to_rois:
+            plane = labels_arr if labels_arr.ndim == 2 else labels_arr[tuple(0 for _ in range(labels_arr.ndim - 2))]
+            labels_array_to_rois(plane, self.roi_model, scene_key=self._scene_key)
+            self.roi_manager.refresh()
+            self._on_rois_changed()
+        self.history_manager.record('threshold', name, {'method': name}, channel=channel_presentation(source_layer)[0])
+        self.history_panel.refresh()
+        self._mark_dirty()
+
+    def _open_analyze_particles(self):
+        scene = self._scene
+        if scene is None or not scene.images:
+            return
+        t_val, z_val = self._current_t_z()
+        lbl_layer = next((l for l in ([self.viewer.layers.selection.active, *scene.annotations]) if isinstance(l, Labels)), None)
+        if lbl_layer is None:
+            QMessageBox.information(self, 'Analyze Particles', 'Create or select a Labels layer first (e.g. via Process → Segmentation → Threshold).')
+            return
+        lbl_2d = extract_2d_plane(lbl_layer, t_index=t_val, z_index=z_val)
+        planes = [(channel_presentation(l)[0], extract_2d_plane(l, t_index=t_val, z_index=z_val)) for l in scene.images]
+        py_um, px_um = _layer_pixel_size_um(scene.images[0])
+        dlg = AnalyzeParticlesDialog(lbl_2d, planes, (py_um, px_um), parent=self)
+        dlg.locate_requested.connect(self._locate_point_in_canvas)
+        dlg.send_to_rois.connect(lambda ids: self._import_label_ids_to_rois(lbl_2d, ids))
+        dlg.exec()
+
+    def _locate_point_in_canvas(self, y: float, x: float, _label_id: int):
+        scene = self._scene
+        if scene is None or not scene.images:
+            return
+        ref = scene.images[0]
+        world_y = y * float(ref.scale[-2])
+        world_x = x * float(ref.scale[-1])
+        cam = self.viewer.scene.camera
+        cam.center = (*cam.center[:-2], world_y, world_x)
+
+    def _import_label_ids_to_rois(self, lbl_2d: np.ndarray, keep_ids: list[int]):
+        filtered = np.where(np.isin(lbl_2d, keep_ids), lbl_2d, 0)
+        labels_array_to_rois(filtered, self.roi_model, scene_key=self._scene_key, group='Particle')
+        self.roi_manager.refresh()
+        self._on_rois_changed()
+
+    def _open_model_segmentation(self):
+        scene = self._scene
+        if scene is None or not scene.images:
+            return
+        t_val, z_val = self._current_t_z()
+        dlg = ModelSegmentationDialog(scene.images, current_t=t_val, current_z=z_val, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.result_labels is not None:
+            self._create_segmented_labels(
+                dlg.result_layer, dlg.result_labels, dlg.result_name,
+                dlg.import_rois_cb.isChecked(),
+            )
+
+    def _open_colocalization(self):
+        scene = self._scene
+        if scene is None or len(scene.images) < 2:
+            QMessageBox.information(self, 'Colocalization', 'Open a multichannel image with at least 2 channels.')
+            return
+        t_val, z_val = self._current_t_z()
+        rois = self.roi_model.rois_for_scene(self._scene_key)
+        dlg = ColocalizationDialog(scene.images, rois, current_t=t_val, current_z=z_val, parent=self)
+        cyan_mask_cmap = Colormap([[0, 0, 0, 0], [0.1, 0.9, 1.0, 0.65]], name='lutify_coloc_brush')
+        dlg.highlight_mask_changed.connect(
+            lambda ref, mask: self._show_live_preview(ref, mask.astype(np.uint8), colormap=cyan_mask_cmap, opacity=0.8)
+        )
+        dlg.highlight_cleared.connect(self._clear_live_preview)
+        dlg.coloc_mask_layer_requested.connect(
+            lambda ref, mask, name: self.viewer.add_labels(mask, name=name, scale=ref.scale[-2:], units=ref.units[-2:])
+        )
+        dlg.exec()
+
+    # -----------------------------------------------------------------------
+    # Figure & Video Export (Section VIII)
+    # -----------------------------------------------------------------------
+
+    def _open_figure_export(self):
+        scene = self._scene
+        if scene is None or not scene.images:
+            QMessageBox.information(self, 'Figure Export', 'Open an image first.')
+            return
+        t_val, z_val = self._current_t_z()
+        rois = self.roi_model.rois_for_scene(self._scene_key)
+        dlg = FigureExportDialog(scene.images, rois=rois, insets=self.pinned_insets,
+                                 current_t=t_val, current_z=z_val, parent=self)
+        dlg.exec()
+
+    def _export_current_ome_tiff(self):
+        scene = self._scene
+        if scene is None or not scene.images:
+            return
+        path, _ = QFileDialog.getSaveFileName(self, 'Export OME-TIFF', 'export.ome.tif', 'OME-TIFF (*.ome.tif *.tif)')
+        if not path:
+            return
+        try:
+            export_ome_tiff(path, scene.images)
+        except Exception as exc:
+            QMessageBox.warning(self, 'Export Failed', str(exc))
+
+    def _open_video_export(self):
+        scene = self._scene
+        if scene is None or not scene.images:
+            QMessageBox.information(self, 'Video Export', 'Open a time-series image first.')
+            return
+        _, z_val = self._current_t_z()
+        rois = self.roi_model.rois_for_scene(self._scene_key)
+        snap = self.time_trace_panel.get_snapshot_for_video()
+        dlg = VideoExportDialog(scene.images, rois=rois, trace_snapshot=snap, current_z=z_val, parent=self)
+        dlg.exec()
+
+    # -----------------------------------------------------------------------
+    # Project Save, Load, Auto-Save & Crash Recovery (Section IX)
+    # -----------------------------------------------------------------------
+
+    def _run_autosave(self):
+        if (not self._running or not self._dirty
+                or not any(g.path for g in self._groups.values())
+                or self._autosave_worker is not None):
+            return
+        try:
+            snap = snapshot_project_state(self, notes=self._project_notes)
+        except Exception as exc:
+            self._on_autosave_error(exc)
+            return
+        self._autosave_cancelled = False
+        target = self._session_autosave_path
+        worker = create_worker(
+            write_project_snapshot,
+            target,
+            snap,
+            create_version_snapshot=False,
+            cancel_check=lambda: self._autosave_cancelled,
+            _start_thread=False,
+            _ignore_errors=True,
+        )
+        self._autosave_worker = worker
+        worker.returned.connect(self._on_autosave_done)
+        worker.errored.connect(self._on_autosave_error)
+        worker.finished.connect(lambda w=worker: self._on_autosave_finished(w))
+        worker.start()
+
+    def _on_autosave_done(self, _path=None):
+        if not self._running or self._autosave_cancelled:
+            return
+        self._last_autosave_time = datetime.now().strftime('%H:%M:%S')
+        self._last_autosave_error = None
+        dock = self._dock()
+        if dock is not None:
+            dock.setToolTip(f'Last auto-saved at {self._last_autosave_time}')
+
+    def _on_autosave_error(self, exc):
+        if isinstance(exc, InterruptedError) or self._autosave_cancelled:
+            cleanup_temp_files(self._session_autosave_path.with_suffix('.lutify.assets'))
+            return
+        self._last_autosave_error = str(exc)
+        last = self._last_autosave_time or 'never'
+        show_warning(f'Auto-save failed ({exc}). Last successful auto-save: {last}')
+        dock = self._dock()
+        if dock is not None:
+            dock.setToolTip(f'Auto-save failed ({exc}); last saved: {last}')
+
+    def _on_autosave_finished(self, worker):
+        if self._autosave_worker is worker:
+            self._autosave_worker = None
+
+    def save_project_quick(self):
+        if self._project_path is None:
+            self.save_project_as_dialog()
+            return
+        try:
+            save_project(self._project_path, self, notes=self._project_notes, create_version_snapshot=True)
+            record_recent_project(self._project_path)
+            self._dirty = False
+            self._update_dock_title()
+        except Exception as exc:
+            QMessageBox.warning(self, 'Save Project Failed', str(exc))
+
+    def save_project_as_dialog(self):
+        default = str(self._project_path) if self._project_path else 'Experiment_01.lutify'
+        path, _ = QFileDialog.getSaveFileName(self, 'Save Lutify Project', default, 'Lutify Project (*.lutify)')
+        if not path:
+            return
+        try:
+            saved = save_project(path, self, notes=self._project_notes, create_version_snapshot=True)
+            self._project_path = saved
+            record_recent_project(saved)
+            self._dirty = False
+            self._update_dock_title()
+        except Exception as exc:
+            QMessageBox.warning(self, 'Save Project Failed', str(exc))
+
+    def open_project_dialog(self):
+        path, _ = QFileDialog.getOpenFileName(self, 'Open Lutify Project', '', 'Lutify Project (*.lutify)')
+        if path:
+            self.load_project(path)
+
+    def load_project(self, path: str | Path, *, silent: bool = False):
+        proj = Path(path)
+        if not proj.is_file():
+            if not silent:
+                QMessageBox.warning(self, 'Open Project', f'Project file not found:\n{proj}')
+            return False
+        try:
+            manifest = json.loads(proj.read_text(encoding='utf-8'))
+        except Exception as exc:
+            if not silent:
+                QMessageBox.warning(self, 'Invalid Project File', str(exc))
+            return False
+
+        resolved = resolve_project_files(manifest, proj.parent, parent_widget=None if silent else self)
+        assets_dir = resolve_assets_dir(manifest, proj)
+        missing_assets: list[str] = []
+
+        if manifest.get('measurements_config'):
+            self.roi_model.config = SetMeasurementsConfig.from_dict(manifest['measurements_config'])
+        self._project_notes = str(manifest.get('notes', ''))
+        if manifest.get('experimental_events') is not None:
+            self.time_trace_panel.set_events([ExperimentalEvent.from_dict(e) for e in manifest.get('experimental_events', [])])
+        if manifest.get('operation_history') is not None:
+            self.history_manager.entries = list(manifest.get('operation_history', []))
+            self.history_panel.refresh()
+        self.pinned_insets = [
+            PinnedInset(name=i['name'], center_yx=tuple(i['center_yx']), radius_px=int(i['radius_px']),
+                        zoom_factor=int(i['zoom_factor']), border_color=i.get('border_color', '#facc15'))
+            for i in manifest.get('pinned_insets', [])
+        ]
+
+        active_target = None
+        for fentry in manifest.get('files', []):
+            orig_path = fentry.get('path', '')
+            raw_path = resolved.get(orig_path)
+            if not raw_path or not Path(raw_path).is_file():
+                missing_assets.append(f'Source file missing: {orig_path}')
+                continue
+            self.open_paths([raw_path])
+            key = normcase(abspath(raw_path))
+            group = self._groups.get(key)
+            if group is None:
+                continue
+            group.expanded = bool(fentry.get('expanded', False))
+            if fentry.get('is_current'):
+                active_target = (key, fentry.get('active_scene', group.active_scene))
+            for _sk_str, sc_data in fentry.get('scenes', {}).items():
+                s_key = sc_data.get('scene_key', 0)
+                scene = group.scenes.get(s_key)
+                if scene is None:
+                    continue
+                # Replace prior annotations & ROIs for this scene so repeated project loads never duplicate state
+                existing_anns = list(scene.annotations)
+                if existing_anns:
+                    with self._internal_change():
+                        for old_ann in existing_anns:
+                            if old_ann in self.viewer.layers:
+                                self.viewer.layers.remove(old_ann)
+                            self._unregister(old_ann)
+                self.roi_model.rois = [r for r in self.roi_model.rois if r.scene_key != (key, s_key)]
+
+                for img, ch_cfg in zip(scene.images, sc_data.get('channels', [])):
+                    apply_channel_override(img, name=ch_cfg.get('name'), wavelength=ch_cfg.get('wavelength'),
+                                           colormap=ch_cfg.get('colormap'))
+                    img.auto_contrast = False
+                    img._should_calc_clims = False
+                    if ch_cfg.get('contrast_limits'):
+                        img.contrast_limits = tuple(ch_cfg['contrast_limits'])
+                    img.gamma = float(ch_cfg.get('gamma', 1.0))
+                    img.opacity = float(ch_cfg.get('opacity', 1.0))
+                    self._visibility[img] = bool(ch_cfg.get('visible', True))
+                    _DISPLAY_FLAGS[img] = {
+                        'invert': bool(ch_cfg.get('invert', False)),
+                        'saturation': bool(ch_cfg.get('saturation', False)),
+                        'log': bool(ch_cfg.get('log', False)),
+                        'scope': str(ch_cfg.get('scope', 'frame')),
+                    }
+                    if ch_cfg.get('properties'):
+                        img.metadata['napari_lutify_properties'] = ch_cfg['properties']
+                    if ch_cfg.get('scale') and len(ch_cfg['scale']) == img.ndim:
+                        img.scale = tuple(ch_cfg['scale'])
+                    if ch_cfg.get('units') and len(ch_cfg['units']) == img.ndim:
+                        img.units = tuple(ch_cfg['units'])
+                for ann in sc_data.get('annotations', []):
+                    atype = ann.get('type')
+                    meta = {'napari_lutify_document_path': group.path, 'napari_lutify_document_scene': s_key}
+                    opts = {'name': ann['name'], 'visible': ann.get('visible', True),
+                            'opacity': ann.get('opacity', 1.0), 'metadata': meta}
+                    if ann.get('scale'):
+                        opts['scale'] = tuple(ann['scale'])
+                    if ann.get('units'):
+                        opts['units'] = tuple(ann['units'])
+                    if ann.get('translate'):
+                        opts['translate'] = tuple(ann['translate'])
+                    if ann.get('axis_labels'):
+                        opts['axis_labels'] = tuple(ann['axis_labels'])
+                    if ann.get('affine'):
+                        opts['affine'] = np.asarray(ann['affine'], dtype=float)
+                    if atype == 'shapes':
+                        data = [np.asarray(d, dtype=float) for d in ann.get('data', [])]
+                        opts['shape_type'] = ann.get('shape_type', 'polygon')
+                        layer = Layer.create(data, opts, 'shapes')
+                        self._register(layer)
+                    elif atype == 'points':
+                        data = np.asarray(ann.get('data', []), dtype=float)
+                        layer = Layer.create(data, opts, 'points')
+                        self._register(layer)
+                    elif atype in ('labels', 'child_image') and ann.get('asset'):
+                        asset_name = str(ann['asset'])
+                        ap = assets_dir / asset_name
+                        if not ap.is_file():
+                            missing_assets.append(f'{ann.get("name", atype)}: {asset_name}')
+                            continue
+                        try:
+                            with np.load(ap) as npz:
+                                arr = np.array(npz['data'], copy=True)
+                        except Exception as exc:
+                            missing_assets.append(f'{ann.get("name", atype)}: {asset_name} ({exc})')
+                            continue
+                        if atype == 'labels':
+                            layer = Layer.create(arr, opts, 'labels')
+                        else:
+                            meta['napari_lutify_child_image'] = True
+                            meta['napari_lutify_processing_history'] = ann.get('processing_history', [])
+                            if ann.get('source_frame_indices'):
+                                meta['napari_lutify_source_frame_indices'] = dict(ann['source_frame_indices'])
+                            opts['colormap'] = ann.get('colormap', 'gray')
+                            layer = Layer.create(arr, opts, 'image')
+                        self._register(layer)
+                for rdata in sc_data.get('rois', []):
+                    rec = ROIRecord.from_dict(rdata, scene_key=(key, s_key))
+                    self.roi_model.rois.append(rec)
+                # Restore saved active channel & view state (T/Z step, camera center & zoom)
+                active_ch_name = sc_data.get('active_channel')
+                if active_ch_name:
+                    scene.channel = next(
+                        (img for img in scene.images if (lutify_metadata(img.metadata, 'name') or img.name) == active_ch_name),
+                        None,
+                    )
+                vdata = sc_data.get('view')
+                if isinstance(vdata, dict) and vdata.get('step') is not None:
+                    n_step = len(vdata['step'])
+                    scene.view = _ViewState(
+                        tuple(vdata['step']),
+                        tuple(vdata.get('order', range(n_step))),
+                        int(vdata.get('ndisplay', 2)),
+                        ((0.0,) * n_step, (0.0,) * n_step),
+                        tuple(vdata.get('center', (0.0, 0.0))),
+                        float(vdata.get('zoom', 1.0)),
+                        tuple(vdata.get('angles', (0.0, 0.0, 90.0))),
+                    )
+
+        if active_target is not None:
+            self._activate(*active_target, capture=False)
+        self._project_path = proj
+        record_recent_project(proj)
+        self._dirty = False
+        self._last_load_missing_assets = list(missing_assets)
+        self._partial_recovery = bool(missing_assets)
+        self._update_dock_title()
+        self.roi_manager.refresh()
+        self._sync_roi_overlays()
+        if missing_assets and not silent:
+            listing = '\n'.join(f'• {item}' for item in missing_assets[:12])
+            extra_msg = f'\n… and {len(missing_assets) - 12} more.' if len(missing_assets) > 12 else ''
+            QMessageBox.warning(
+                self,
+                'Partial Project Recovery',
+                f'Project loaded with partial recovery ({len(missing_assets)} missing/unreadable asset(s)):\n\n'
+                f'{listing}{extra_msg}',
+            )
+        return True
+
+    def _populate_recent_menu(self):
+        self._recent_menu.clear()
+        recent = load_recent_projects()
+        if not recent:
+            act = self._recent_menu.addAction('(No recent projects)')
+            act.setEnabled(False)
+            return
+        for p in recent:
+            self._recent_menu.addAction(p, lambda path=p: self.load_project(path))
+
+    def _open_version_history(self):
+        if self._project_path is None:
+            QMessageBox.information(self, 'Version History', 'Save the current project first to enable version history.')
+            return
+        dlg = VersionHistoryDialog(self._project_path, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.selected_snapshot is not None:
+            self.load_project(dlg.selected_snapshot)
+
+    def _open_project_notes(self):
+        dlg = ProjectNotesDialog(self._project_notes, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._project_notes = dlg.notes_text()
+            self._mark_dirty()
+
+    def _pack_project_dialog(self):
+        if self._project_path is None:
+            self.save_project_as_dialog()
+            if self._project_path is None:
+                return
+        out, _ = QFileDialog.getSaveFileName(self, 'Pack Project Archive', f'{self._project_path.stem}_bundle.zip', 'ZIP Archive (*.zip)')
+        if not out:
+            return
+        ans = QMessageBox.question(
+            self, 'Include Raw Data?',
+            'Also copy the referenced raw microscopy files (.nd2 / .tif) into the zip bundle?\n'
+            'Choose No to pack only the project, annotations, ROIs, and assets.',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        try:
+            pack_project(self._project_path, out, include_raw_data=(ans == QMessageBox.StandardButton.Yes))
+            QMessageBox.information(self, 'Project Packed', f'Saved portable bundle to:\n{out}')
+        except Exception as exc:
+            QMessageBox.warning(self, 'Pack Failed', str(exc))
+
+    def _open_recovery_dialog(self):
+        snaps = [p for p in list_recovery_snapshots() if p != self._session_autosave_path]
+        if not snaps:
+            QMessageBox.information(self, 'Crash Recovery', 'No unrecovered auto-save snapshots were found.')
+            return
+        names = [p.name for p in snaps]
+        chosen, ok = QInputDialog.getItem(self, 'Recover Session', 'Auto-saved snapshot:', names, 0, False)
+        if ok:
+            self.load_project(snaps[names.index(chosen)])
+
+    # -----------------------------------------------------------------------
+    # Workflow Editor & Batch Processing (Section X)
+    # -----------------------------------------------------------------------
+
+    def _open_workflow_editor(self, workflow: WorkflowDefinition | None = None):
+        dlg = WorkflowEditorDialog(workflow, parent=self)
+        dlg.run_current_requested.connect(self._run_workflow_on_current_scene)
+        dlg.exec()
+
+    def _run_workflow_on_current_scene(self, workflow: WorkflowDefinition):
+        scene = self._scene
+        if scene is None or not scene.images:
+            QMessageBox.information(self, 'Run Workflow', 'Open an image first.')
+            return
+        t_val, z_val = self._current_t_z()
+        planes = [(channel_presentation(l)[0], extract_2d_plane(l, t_index=t_val, z_index=z_val)) for l in scene.images]
+        py_um, px_um = _layer_pixel_size_um(scene.images[0])
+        try:
+            res = run_workflow_on_planes(planes, workflow, pixel_size_um=(py_um, px_um),
+                                         file_label=self._groups[self._current].name)
+        except Exception as exc:
+            QMessageBox.warning(self, 'Workflow Failed', str(exc))
+            return
+        ref = scene.images[0]
+        if res['labels'] is not None:
+            self.viewer.add_labels(res['labels'], name=f'{workflow.name} Labels',
+                                   scale=ref.scale[-2:], units=ref.units[-2:])
+        if res['measurements']:
+            dlg = ROIMeasurementTableDialog(res['measurements'], parent=self)
+            dlg.setWindowTitle(f'Workflow Results — {workflow.name}')
+            dlg.exec()
+
+    # -----------------------------------------------------------------------
+    # Core Layer Registration & Scene Switching (preserving 100% v0.2.17 contracts)
+    # -----------------------------------------------------------------------
 
     def _register(self, layer, *, native_insert=False):
         if layer in self._membership:
@@ -449,7 +1979,6 @@ class NapariLutify(QWidget):
             self._align_derived_labels(layer, scene.images)
         if (isinstance(layer, Image) and scene.images
                 and (scene is self._child_menu_scene or inherited and not _is_image_channel(parent))):
-            # A converted mask stays a child unless it restores the only image.
             layer.metadata['napari_lutify_child_image'] = True
         next_layer = None
         if native_insert:
@@ -483,7 +2012,6 @@ class NapariLutify(QWidget):
         if not matches:
             return
         reference = matches[0]
-        # Apply only when all same-shape channels share a common transform.
         if any(image.units != reference.units or not np.allclose(image.affine.affine_matrix, reference.affine.affine_matrix)
                or not np.allclose(image.scale, reference.scale) or not np.allclose(image.translate, reference.translate)
                or not np.allclose(image.rotate, reference.rotate) or not np.allclose(image.shear, reference.shear)
@@ -520,8 +2048,6 @@ class NapariLutify(QWidget):
             scene.channel = None
         if scene.active is layer:
             scene.active = None
-        # A native conversion or split can remove the last layer before
-        # inserting its replacement. Keep its file and series until then.
         if scene is not self._menu_scene:
             self._prune_scene(key, series)
 
@@ -547,6 +2073,7 @@ class NapariLutify(QWidget):
         elif self._scene is not None and event.value in self._scene.annotations:
             self._scene.active = event.value
             self._groups[key].expanded = True
+        self._mark_dirty()
         self._refresh_timer.start(0)
 
     def _layer_removed(self, event):
@@ -554,6 +2081,7 @@ class NapariLutify(QWidget):
             return
         self._montage.discard(event.value)
         self._unregister(event.value)
+        self._mark_dirty()
         self._refresh_timer.start(0)
 
     def _layers_reordered(self, event=None):
@@ -600,8 +2128,6 @@ class NapariLutify(QWidget):
             steps = [(count - 1) // 2 for count in dims.nsteps]
             group = self._groups[self._current]
             if group.path and Path(group.path).suffix.lower() == '.nd2' and scene.images:
-                # Map the image's time axis onto napari's right-aligned axes.
-                # A stack without a time axis starts at its first plane.
                 image = scene.images[0]
                 offset = dims.ndim - image.ndim
                 hidden = [axis for axis in dims.not_displayed if axis >= offset]
@@ -622,8 +2148,6 @@ class NapariLutify(QWidget):
         )
 
     def _remember_links(self, departing):
-        # LayerList.remove unlinks the layer. In napari 0.9.2 only the link
-        # registry exposes the actual attribute subset for each pair.
         if not departing:
             return
         for left, right, attribute in tuple(_UNLINKERS):
@@ -643,9 +2167,6 @@ class NapariLutify(QWidget):
             return
         self._refresh_timer.stop()
         target, self._pending = self._pending, None
-        # A native import adds layers before its deferred tree refresh. If
-        # the user already picked another file, honor that click directly,
-        # keeping the view captured before the import changed the dimensions.
         if self._file_selection_timer.isActive():
             item = self._selected_file_item()
             if item is not None and self._switching_file(item):
@@ -660,12 +2181,15 @@ class NapariLutify(QWidget):
         self._file_selection_timer.stop()
         self._refresh_timer.stop()
         self._pending = None
+        self._clear_live_preview()
         previous = self._scene
         if capture:
             self._capture_view()
         group = self._groups.get(key)
         scene = group.scenes.get(series) if group else None
         changed = previous is not scene
+        if changed:
+            self._invalidate_trace_worker()
         desired = scene.layers if scene is not None else []
         membership_changed = tuple(self.viewer.layers) != tuple(desired)
         if changed or membership_changed:
@@ -678,8 +2202,6 @@ class NapariLutify(QWidget):
                 self._restore_blending()
             departing = [layer for layer in self.viewer.layers if layer not in desired]
             self._remember_links(set(departing))
-            # Let napari synchronize the GPU and collect resources once
-            # for the departing scene before building the next one.
             if departing:
                 with self.viewer.layers.batched_update():
                     for layer in departing:
@@ -724,7 +2246,10 @@ class NapariLutify(QWidget):
         images = scene.images if scene is not None else []
         self.channel_controls.set_layers(images, retained=self._membership)
         self.close_file_button.setEnabled(group is not None)
+        self.compare_button.setEnabled(len(self._groups) >= 2)
         self._build_channel_bar(images)
+        self.roi_manager.set_scene(self._scene_key)
+        self._sync_roi_overlays()
         self._refresh_results()
 
     def _refresh_results(self):
@@ -869,6 +2394,8 @@ class NapariLutify(QWidget):
     def _apply_appearance(self, event=None):
         mode = self._appearance_settings.mode
         self.appearance.setCurrentText(mode)
+        for label, act in self._appearance_actions.items():
+            act.setChecked(label == mode)
         if mode == 'Follow System':
             if not self._appearance_timer.isActive():
                 self._appearance_timer.start()
@@ -881,6 +2408,66 @@ class NapariLutify(QWidget):
             self.viewer.theme = theme
 
     def _sync_appearance(self, event=None):
+        theme = get_theme(self.viewer.theme)
+        is_dark = QColor(theme.background.as_hex()).lightness() < 128
+        if is_dark:
+            panel_bg = '#202124'
+            btn_bg = '#2C2F35'
+            btn_hover = '#393D44'
+            btn_border = '#3C4048'
+            text_hex = '#E8EAED'
+            icon_hex = '#D8DCE2'
+            sep_hex = '#33363C'
+            focus_hex = '#93D4FF'
+        else:
+            panel_bg = '#FBFBFC'
+            btn_bg = '#FFFFFF'
+            btn_hover = '#E8EBEF'
+            btn_border = '#D6DAE0'
+            text_hex = '#202226'
+            icon_hex = '#24272D'
+            sep_hex = '#E1E4E8'
+            focus_hex = '#005C9F'
+
+        self.open_button.setIcon(tool_icon('folder_open', icon_hex, 16))
+        self.appearance_icon_button.setIcon(tool_icon('theme_auto', icon_hex, 18))
+        self.setStyleSheet(f'''
+            QWidget#napariLutifyPanel {{ background: {panel_bg}; }}
+            QPushButton#lutifyOpenImages {{
+                background: {btn_bg};
+                color: {text_hex};
+                border: 1px solid {btn_border};
+                border-radius: 5px;
+                padding: 0 10px;
+                font-weight: 500;
+            }}
+            QPushButton#lutifyOpenImages:hover {{ background: {btn_hover}; }}
+            QPushButton#lutifyOpenImages:focus {{ border: 1px solid {focus_hex}; }}
+            QComboBox#lutifyAppearanceCombo {{
+                background: {btn_bg};
+                color: {text_hex};
+                border: 1px solid {btn_border};
+                border-radius: 5px;
+                padding: 0 8px;
+            }}
+            QComboBox#lutifyAppearanceCombo:hover {{ background: {btn_hover}; }}
+            QComboBox#lutifyAppearanceCombo:focus {{ border: 1px solid {focus_hex}; }}
+            QToolButton#lutifyAppearanceIcon {{
+                background: {btn_bg};
+                border: 1px solid {btn_border};
+                border-radius: 5px;
+                padding: 0px;
+            }}
+            QToolButton#lutifyAppearanceIcon:hover {{ background: {btn_hover}; }}
+            QToolButton#lutifyAppearanceIcon:focus {{ border: 1px solid {focus_hex}; }}
+            QToolButton#lutifyAppearanceIcon::menu-indicator {{ image: none; width: 0px; height: 0px; }}
+            QFrame#lutifyToolbarSeparator {{
+                background: {sep_hex};
+                border: none;
+                max-height: 1px;
+                min-height: 1px;
+            }}
+        ''')
         self._refresh_file_tree()
         if self._scene is not None:
             self._build_channel_bar(self._scene.images)
@@ -900,8 +2487,6 @@ class NapariLutify(QWidget):
         if previous == state:
             self._sync_file_tree()
             return
-        # Adding a child should not tear down the button that was just
-        # clicked, or reset the scroll position of the entire file list.
         rebuild = (previous is None or previous[0] != theme_id
                    or [row[:3] for row in previous[1]] != [row[:3] for row in rows])
         if rebuild:
@@ -1050,8 +2635,6 @@ class NapariLutify(QWidget):
         if item is None or not self._running:
             self._file_selection_timer.stop()
             return
-        # Coalesce keyboard repeats and clicks queued during a slow import.
-        # Keep selection within the current document immediate.
         self._file_selection_timer.start(35 if self._switching_file(item) else 0)
 
     def _select_file(self, *, capture=True):
@@ -1098,24 +2681,30 @@ class NapariLutify(QWidget):
         screen = self.file_list.viewport().mapToGlobal(position)
         is_file = item.parent() is None
         previous = self._current
+        extra_actions = []
         if is_file:
             key = item.data(0, Qt.ItemDataRole.UserRole)
             group = self._groups.get(key)
             if group is None:
                 return
-            # Resolve the same image as a left click on the file. A previously
-            # selected annotation must not receive an image command.
             scene = group.scene
             image = scene.channel or next(iter(scene.images), None)
             self._capture_view()
             scene.active = image
             self._activate(key, group.active_scene, capture=False, selected_layers=[image] if image else [])
             can_delete = not any(layer.locked for s in group.scenes.values() for layer in s.layers)
+            extra_actions.append(('Properties', lambda k=key: self._open_properties_for_group(k)))
+            if len(self._groups) >= 2:
+                extra_actions.append(('Link Views / Compare…', self._open_link_views))
         else:
             self._select_children(item)
             key = self._current
             group = self._groups[key]
             can_delete = any(not layer.locked for layer in self.viewer.layers.selection)
+            child_layer = item.data(0, Qt.ItemDataRole.UserRole)
+            hist = lutify_metadata(getattr(child_layer, 'metadata', {}), 'processing_history')
+            if hist:
+                extra_actions.append(('Processing History…', lambda l=child_layer, h=hist: self._open_layer_history(l, h)))
 
         series = group.active_scene
         scene = group.scene
@@ -1123,14 +2712,13 @@ class NapariLutify(QWidget):
         self._menu_scene = scene
         self._child_menu_scene = None if is_file else scene
         try:
-            delete_requested = self._exec_layer_menu(screen, can_delete)
+            delete_requested = self._exec_layer_menu(screen, can_delete, extra_actions=extra_actions)
         finally:
             self._menu_scene = None
             self._child_menu_scene = None
             if self._groups.get(key) is group and group.scenes.get(series) is scene:
                 self._prune_scene(key, series)
 
-        # Run deletion after the native menu closes and recheck the target.
         if not delete_requested or not self._running or self._scene is not scene:
             return
         if is_file:
@@ -1139,22 +2727,33 @@ class NapariLutify(QWidget):
             self._remove_file(key, confirm=True)
         elif (targets and set(targets) == set(self.viewer.layers.selection)
               and all(layer in scene.annotations for layer in targets)):
-            # remove_selected() selects the previous layer by index, which
-            # can unexpectedly switch to a different, hidden image channel.
             with self.viewer.layers.batched_update():
                 for layer in targets:
                     if not layer.locked:
                         self.viewer.layers.remove(layer)
 
-    def _exec_layer_menu(self, screen, can_delete):
-        """Use napari's current actions and append Delete for this popup only."""
+    def _open_layer_history(self, layer, history: list[dict]):
+        dlg = ProcessingHistoryDialog(layer.name, history, parent=self)
+        dlg.rerun_requested.connect(
+            lambda entry: self._open_process_dialog(entry['op_key'], initial_params={**entry.get('params', {}), '_units': entry.get('units', 'px')})
+        )
+        dlg.exec()
+
+    def _exec_layer_menu(self, screen, can_delete, *, extra_actions=()):
+        """Use napari's current actions, optional Lutify actions, and Delete at the very bottom."""
         if self._layer_menu is None:
             self._layer_menu = build_qmodel_menu(MenuId.LAYERLIST_CONTEXT, parent=self.file_list)
         menu = self._layer_menu
         menu.update_from_context(get_context(self.viewer.layers))
-        separator = menu.addSeparator()
+        added = [menu.addSeparator()]
+        pending_cb = []
+        for title, cb in extra_actions:
+            act = menu.addAction(title)
+            act.triggered.connect(lambda _c=False, f=cb: pending_cb.append(f))
+            added.append(act)
         delete = menu.addAction('Delete')
         delete.setEnabled(can_delete)
+        added.append(delete)
         delete_requested = False
 
         def request_delete():
@@ -1165,9 +2764,11 @@ class NapariLutify(QWidget):
         try:
             menu.exec(screen)
         finally:
-            for action in (separator, delete):
+            for action in added:
                 menu.removeAction(action)
                 action.deleteLater()
+        if pending_cb:
+            pending_cb[-1]()
         return delete_requested
 
     def _select_series(self, index):
@@ -1232,11 +2833,10 @@ class NapariLutify(QWidget):
         for key in keys:
             for target in targets[key]:
                 target.auto_contrast = False
-                # A lazy image can still be waiting for napari's first-slice limits.
                 target._should_calc_clims = False
                 target.contrast_limits = tuple(source.contrast_limits)
                 target.gamma = source.gamma
-                target.colormap = source.colormap
+                target.colormap = _BASE_COLORMAPS.get(source, source.colormap)
 
     def _copy_channel_settings(self, source):
         targets = self._lut_copy_targets(source)
@@ -1333,6 +2933,8 @@ class NapariLutify(QWidget):
             return
         if event is not None and isinstance(event.source, Layer):
             if event.type == 'data' and _is_image_channel(event.source):
+                invalidate_layer_planes(event.source)
+                self._invalidate_trace_worker()
                 self._measurements.source_changed()
                 self._refresh_results()
                 if self._result_request is not None and self._result_request[0].trace.stale:
@@ -1391,8 +2993,6 @@ class NapariLutify(QWidget):
             if self.viewer.dims.ndisplay != 2:
                 self._montage.clear()
             elif scene.channel is None and (not editing or isinstance(scene.active, Shapes)):
-                # Shapes use the merge's original world coordinates. Keep
-                # the same tiles and camera when only the controls change.
                 self._montage.show(images)
             else:
                 if was_montage and scene.channel is None:
@@ -1429,9 +3029,14 @@ class NapariLutify(QWidget):
 
     def _choose_files(self):
         paths, _ = QFileDialog.getOpenFileNames(
-            self, 'Open Images', '', 'Images (*.nd2 *.tif *.tiff *.png *.jpg *.jpeg *.npy);;All Files (*)'
+            self, 'Open Images', '', 'Images (*.nd2 *.tif *.tiff *.png *.jpg *.jpeg *.npy);;Lutify Projects (*.lutify);;All Files (*)'
         )
-        self.open_paths(paths)
+        project_paths = [p for p in paths if Path(p).suffix.lower() == '.lutify']
+        image_paths = [p for p in paths if Path(p).suffix.lower() != '.lutify']
+        if image_paths:
+            self.open_paths(image_paths)
+        for p in project_paths:
+            self.load_project(p)
 
     def open_paths(self, paths):
         self._file_selection_timer.stop()
@@ -1441,12 +3046,13 @@ class NapariLutify(QWidget):
             self._capture_view()
         for raw_path in paths:
             path = str(raw_path)
+            if Path(path).suffix.lower() == '.lutify':
+                self.load_project(path)
+                continue
             key = normcase(abspath(path))
             try:
                 if key not in self._groups:
                     if get_reader(path) is not None:
-                        # Construct the document's real layer models before inserting
-                        # only its selected series into the active napari viewer.
                         with layer_source(path=path, reader_plugin=PLUGIN_NAME):
                             layers = [Layer.create(data, options, kind) for data, options, kind in read_microscopy(path)]
                         for layer in layers:
@@ -1493,6 +3099,7 @@ class NapariLutify(QWidget):
             self._cancel_t_range()
         active = key == self._current
         if active:
+            self._invalidate_trace_worker()
             self._montage.clear()
         with self._internal_change(), (self.viewer.layers.batched_update() if active else nullcontext()):
             if active:
@@ -1522,13 +3129,36 @@ class NapariLutify(QWidget):
         if not self._running:
             return
         self._running = False
+        self._autosave_timer.stop()
+        self._autosave_cancelled = True
+        if self._autosave_worker is not None:
+            try:
+                self._autosave_worker.quit()
+            except Exception:
+                pass
+            self._autosave_worker = None
+        cleanup_temp_files(self._session_autosave_path.with_suffix('.lutify.assets'))
+        if self._session_autosave_path.exists():
+            try:
+                self._session_autosave_path.unlink()
+            except OSError:
+                pass
+        self._clear_live_preview()
+        if self._magnifier is not None:
+            self._magnifier.close()
+            self._magnifier = None
+        self._remove_menus()
+        self._remove_status_bar()
         self._cancel_t_range()
+        self._invalidate_trace_worker()
         self._result_request = None
         self.results.set_records([])
         self.results.set_busy(False)
         self._file_selection_timer.stop()
         self._refresh_timer.stop()
         self._view_timer.stop()
+        self._hist_timer.stop()
+        self._playback_settle_timer.stop()
         self._appearance_timer.stop()
         for emitter, callback in self._subscriptions():
             emitter.disconnect(callback)
@@ -1570,4 +3200,5 @@ class NapariLutify(QWidget):
         self._native_controls.setVisible(not self._native_controls_hidden)
         self._native_list.setVisible(not self._native_list_hidden)
         self.channel_bar.hide()
+        self.time_trace_panel.hide()
         self.viewer.fit_to_view()
