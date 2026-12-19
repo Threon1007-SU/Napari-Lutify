@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import io
+import itertools
 import math
+import os
+import queue
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -31,24 +35,62 @@ from ._reader import get_frame_timestamps
 # OME-TIFF Multi-Dimensional Raw Export
 # ---------------------------------------------------------------------------
 
-def export_ome_tiff(path: str | Path, layers: list):
-    """Export image channels to a calibrated OME-TIFF preserving axes, calibration, and channel names."""
+def _normalize_ome_axes(layer, ndim: int) -> str:
+    """Return an uppercase OME-compatible axis string of exact length ``ndim``."""
+    raw = [str(a).strip().upper()[:1] for a in getattr(layer, 'axis_labels', ())]
+    if len(raw) != ndim:
+        defaults = ['T', 'Z', 'Y', 'X']
+        if ndim <= len(defaults):
+            raw = defaults[len(defaults) - ndim:]
+        else:
+            raw = ['Q'] * (ndim - len(defaults)) + defaults
+    # Normalize common non-OME letters while keeping YX spatial tail intact
+    mapped = []
+    for idx, ch in enumerate(raw):
+        if idx == ndim - 2:
+            mapped.append('Y')
+        elif idx == ndim - 1:
+            mapped.append('X')
+        elif ch in ('T', 'Z', 'C', 'Q', 'S'):
+            mapped.append(ch)
+        else:
+            mapped.append('Q')
+    return ''.join(mapped)
+
+
+def export_ome_tiff(
+    path: str | Path,
+    layers: list,
+    *,
+    bigtiff: bool | None = None,
+    progress_cb=None,
+) -> bool:
+    """Stream image channels plane-by-plane to a calibrated OME-TIFF without stacking in RAM."""
     if not layers:
         raise ValueError('No image layers to export.')
-    arrays = [np.asarray(l.data[0] if l.multiscale else l.data) for l in layers]
+    path = Path(path)
+    raw_arrays = [l.data[0] if l.multiscale else l.data for l in layers]
     ref = layers[0]
-    ref_shape = arrays[0].shape
-    if any(a.shape != ref_shape for a in arrays[1:]):
+    ref_shape = tuple(int(s) for s in raw_arrays[0].shape)
+    if len(ref_shape) < 2:
+        raise ValueError('OME-TIFF export requires at least 2D image data.')
+    if any(tuple(int(s) for s in a.shape) != ref_shape for a in raw_arrays[1:]):
         raise ValueError('All exported channels must share the same shape for OME-TIFF.')
+    out_dtype = np.result_type(*(a.dtype for a in raw_arrays))
 
-    axes = ''.join(str(a).strip().upper()[:1] for a in ref.axis_labels)
-    if len(layers) > 1:
-        # Insert C axis right before YX
+    base_axes = _normalize_ome_axes(ref, len(ref_shape))
+    multi_channel = len(layers) > 1
+    if multi_channel:
         c_pos = max(0, len(ref_shape) - 2)
-        stacked = np.stack(arrays, axis=c_pos)
-        axes = axes[:c_pos] + 'C' + axes[c_pos:]
+        full_shape = ref_shape[:c_pos] + (len(layers),) + ref_shape[c_pos:]
+        axes = base_axes[:c_pos] + 'C' + base_axes[c_pos:]
     else:
-        stacked = arrays[0]
+        c_pos = None
+        full_shape = ref_shape
+        axes = base_axes
+
+    if len(axes) != len(full_shape):
+        raise ValueError(f'Axis mismatch: axes={axes!r} vs shape={full_shape!r}')
 
     py_um, px_um = _layer_pixel_size_um(ref)
     meta = {'axes': axes, 'Channel': {'Name': [channel_presentation(l)[0] for l in layers]}}
@@ -71,7 +113,60 @@ def export_ome_tiff(path: str | Path, layers: list):
             meta['TimeIncrementUnit'] = 's'
         except Exception:
             pass
-    tifffile.imwrite(str(path), stacked, ome=True, photometric='minisblack', metadata=meta)
+
+    total_bytes = int(np.prod(full_shape, dtype=np.int64)) * np.dtype(out_dtype).itemsize
+    use_bigtiff = bool(bigtiff) if bigtiff is not None else (total_bytes >= 3_500_000_000)
+
+    prefix_shape = full_shape[:-2]
+    total_planes = int(np.prod(prefix_shape, dtype=np.int64)) if prefix_shape else 1
+
+    class _ExportCancelled(Exception):
+        pass
+
+    def _iter_planes():
+        if not prefix_shape:
+            if progress_cb is not None and not progress_cb(0, 1):
+                raise _ExportCancelled()
+            yield np.ascontiguousarray(np.asarray(raw_arrays[0]), dtype=out_dtype)
+            return
+        for plane_idx, coords in enumerate(itertools.product(*(range(s) for s in prefix_shape))):
+            if progress_cb is not None and not progress_cb(plane_idx, total_planes):
+                raise _ExportCancelled()
+            if multi_channel:
+                ch_i = coords[c_pos]
+                layer_coords = coords[:c_pos] + coords[c_pos + 1:]
+                arr = raw_arrays[ch_i]
+            else:
+                layer_coords = coords
+                arr = raw_arrays[0]
+            sliced = arr[layer_coords] if layer_coords else arr
+            yield np.ascontiguousarray(np.asarray(sliced), dtype=out_dtype)
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f'.{path.name}.tmp')
+    try:
+        with tifffile.TiffWriter(str(tmp_path), ome=True, bigtiff=use_bigtiff) as writer:
+            writer.write(
+                _iter_planes(),
+                shape=full_shape,
+                dtype=out_dtype,
+                photometric='minisblack',
+                metadata=meta,
+            )
+        os.replace(tmp_path, path)
+        return True
+    except _ExportCancelled:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -567,9 +662,10 @@ def export_video_file(
     show_rois: bool = False,
     trace_snapshot: dict | None = None,
     progress_cb=None,
+    queue_maxsize: int = 2,
 ):
-    """Export time-series video to MP4 or GIF with optional synced time trace & event markers."""
-    import imageio.v3 as iio
+    """Stream time-series video frames through a bounded queue to MP4 or GIF."""
+    import imageio
 
     path = Path(path)
     t_ax = _axis_index(layers[0], ('t', 'time'))
@@ -583,26 +679,103 @@ def export_video_file(
             speed_label = f'{fps * dt:.2g}×'
 
     frame_list = list(range(max(0, start_frame), min(n_t, end_frame + 1), max(1, int(step))))
-    rendered = []
-    for idx, f in enumerate(frame_list):
-        if progress_cb is not None and not progress_cb(idx, len(frame_list)):
-            return False
-        t_val = float(times[f]) if f < len(times) else float(f)
-        img = render_video_frame(
-            layers, f, z_index=z_index, layout_mode=layout_mode,
-            show_timestamp=show_timestamp, time_value=t_val, time_unit=unit,
-            speed_label=speed_label, show_scale_bar=show_scale_bar,
-            rois=rois, show_rois=show_rois, trace_snapshot=trace_snapshot,
-        )
-        rendered.append(img)
-    if not rendered:
+    if not frame_list:
         return False
 
-    if path.suffix.lower() == '.gif':
-        iio.imwrite(str(path), rendered, duration=1000.0 / max(0.5, float(fps)), loop=0)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f'.{path.stem}.tmp{path.suffix}')
+    is_gif = path.suffix.lower() == '.gif'
+    writer_kwargs = (
+        {'mode': 'I', 'duration': 1.0 / max(0.5, float(fps)), 'loop': 0}
+        if is_gif
+        else {'fps': max(1.0, float(fps)), 'codec': 'libx264', 'macro_block_size': 16}
+    )
+
+    frame_q: queue.Queue = queue.Queue(maxsize=max(1, int(queue_maxsize)))
+    sentinel = object()
+    writer_error: list[BaseException] = []
+    stop_event = threading.Event()
+
+    def _encoder_thread():
+        try:
+            with imageio.get_writer(str(tmp_path), **writer_kwargs) as writer:
+                while True:
+                    item = frame_q.get()
+                    try:
+                        if item is sentinel:
+                            break
+                        if not stop_event.is_set():
+                            writer.append_data(item)
+                    finally:
+                        del item
+                        frame_q.task_done()
+        except BaseException as exc:
+            writer_error.append(exc)
+            stop_event.set()
+            # Drain any remaining items so producer cannot deadlock
+            while True:
+                try:
+                    rem = frame_q.get_nowait()
+                    frame_q.task_done()
+                    if rem is sentinel:
+                        break
+                except queue.Empty:
+                    break
+
+    encoder = threading.Thread(target=_encoder_thread, daemon=True)
+    encoder.start()
+    cancelled = False
+    try:
+        for idx, f in enumerate(frame_list):
+            if writer_error:
+                raise writer_error[0]
+            if progress_cb is not None and not progress_cb(idx, len(frame_list)):
+                cancelled = True
+                stop_event.set()
+                break
+            t_val = float(times[f]) if f < len(times) else float(f)
+            img = render_video_frame(
+                layers, f, z_index=z_index, layout_mode=layout_mode,
+                show_timestamp=show_timestamp, time_value=t_val, time_unit=unit,
+                speed_label=speed_label, show_scale_bar=show_scale_bar,
+                rois=rois, show_rois=show_rois, trace_snapshot=trace_snapshot,
+            )
+            while not stop_event.is_set():
+                try:
+                    frame_q.put(img, timeout=0.1)
+                    break
+                except queue.Full:
+                    continue
+            del img
+    except BaseException:
+        stop_event.set()
+        try:
+            frame_q.put(sentinel, timeout=1.0)
+        except queue.Full:
+            pass
+        encoder.join(timeout=5.0)
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     else:
-        iio.imwrite(str(path), rendered, fps=max(1.0, float(fps)))
-    return True
+        frame_q.put(sentinel)
+        encoder.join()
+        if writer_error:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise writer_error[0]
+        if cancelled:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False
+        os.replace(tmp_path, path)
+        return True
 
 
 class VideoExportDialog(QDialog):

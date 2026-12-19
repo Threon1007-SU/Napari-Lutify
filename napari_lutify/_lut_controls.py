@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import dataclass
 from weakref import WeakKeyDictionary, WeakSet
 
 import numpy as np
@@ -15,6 +16,7 @@ from qtpy.QtWidgets import (
 )
 from superqt import QLabeledDoubleSlider
 
+from ._plane_cache import PLANE_CACHE, get_cached_2d_plane
 from ._reader import PLUGIN_NAME, WAVELENGTHS, known_wavelength, lutify_metadata
 
 
@@ -84,69 +86,168 @@ def _sensor_saturation_threshold(layer) -> float | None:
         except (TypeError, ValueError):
             pass
     dtype = np.dtype(layer.dtype)
-    if np.issubdtype(dtype, np.unsignedinteger):
-        return float(np.iinfo(dtype).max)
-    if np.issubdtype(dtype, np.signedinteger):
+    if np.issubdtype(dtype, np.unsignedinteger) or np.issubdtype(dtype, np.signedinteger):
         return float(np.iinfo(dtype).max)
     return None
 
 
-def sample_layer_pixels(layer, scope: str = 'frame', roi_mask: np.ndarray | None = None) -> np.ndarray:
-    """Extract 1D finite float64 pixel samples for histogram & percentile computation.
+@dataclass
+class _HistogramDistribution:
+    """Cached intensity distribution enabling O(1) black/white drags & percentile lookups."""
+    total: int
+    bincounts: np.ndarray | None   # Exact 256- or 65536-bin counts for uint8 / uint16
+    cdf: np.ndarray | None         # Cumulative sum of bincounts for instant stats/percentiles
+    samples: np.ndarray | None     # Float/int32 fallback finite 1D samples
+    sampled_planes: int | None = None
+    total_planes: int | None = None
 
-    scope: 'frame' (current 2D slice), 'stack' (full or uniformly subsampled stack),
-           or 'roi' (pixels inside roi_mask on current slice).
-    """
-    raw = None
-    if scope in ('frame', 'roi'):
-        try:
-            sliced = getattr(layer._slice, 'image', None)
-            if sliced is not None and sliced.raw is not None and sliced.raw.size > 0:
-                raw = np.asarray(sliced.raw)
-        except Exception:
-            raw = None
-        if raw is None:
-            data = layer.data[0] if layer.multiscale else layer.data
-            if data.ndim <= 2 or (layer.rgb and data.ndim == 3):
-                raw = np.asarray(data)
+    def histogram_in_domain(self, lo: float, hi: float, bins: int = 128) -> tuple[np.ndarray, np.ndarray]:
+        edges = np.linspace(float(lo), float(hi), bins + 1)
+        if self.total == 0 or hi <= lo:
+            return np.zeros(bins, dtype=np.int64), edges
+        if self.bincounts is not None and self.cdf is not None:
+            n_max = len(self.bincounts)
+            # Rebin directly from exact uint8/uint16 CDF in O(bins) — zero pixel rescan!
+            lo_idx = np.clip(np.ceil(edges[:-1]).astype(np.int64), 0, n_max)
+            hi_idx = np.clip(np.ceil(edges[1:]).astype(np.int64), 0, n_max)
+            # Include right boundary in the last bin just like np.histogram
+            last_hi = int(np.clip(np.floor(edges[-1]) + 1, 0, n_max))
+            hi_idx[-1] = max(hi_idx[-1], last_hi)
+            hi_idx = np.maximum(hi_idx, lo_idx)
+            c_hi = np.where(hi_idx > 0, self.cdf[np.minimum(hi_idx - 1, n_max - 1)], 0)
+            c_lo = np.where(lo_idx > 0, self.cdf[np.minimum(lo_idx - 1, n_max - 1)], 0)
+            return (c_hi - c_lo).astype(np.int64), edges
+        if self.samples is not None and self.samples.size > 0:
+            counts, _ = np.histogram(self.samples, bins=edges)
+            return counts.astype(np.int64), edges
+        return np.zeros(bins, dtype=np.int64), edges
+
+    def saturation_stats(self, black: float, white: float, sensor_max: float | None) -> dict[str, float | None]:
+        if self.total == 0:
+            return {
+                'total': 0, 'below_black_pct': 0.0, 'display_clipped_pct': 0.0,
+                'sensor_saturated_pct': 0.0 if sensor_max is not None else None,
+                'sensor_max': sensor_max,
+            }
+        if self.cdf is not None and self.bincounts is not None:
+            n_max = len(self.bincounts)
+            b_idx = int(np.floor(black))
+            below = 0 if b_idx < 0 else (self.total if b_idx >= n_max else int(self.cdf[b_idx]))
+            w_idx = int(np.ceil(white))
+            if w_idx <= 0:
+                clipped = self.total
+            elif w_idx >= n_max:
+                clipped = 0
             else:
-                lead = data.ndim - (3 if layer.rgb else 2)
-                idx = tuple(0 for _ in range(lead)) + (slice(None),) * (data.ndim - lead)
-                raw = np.asarray(data[idx])
+                clipped = self.total - int(self.cdf[w_idx - 1])
+            sensor_sat = None
+            if sensor_max is not None:
+                s_idx = int(np.ceil(sensor_max))
+                if s_idx <= 0:
+                    sat_n = self.total
+                elif s_idx >= n_max:
+                    sat_n = 0
+                else:
+                    sat_n = self.total - int(self.cdf[s_idx - 1])
+                sensor_sat = sat_n / self.total * 100.0
+            return {
+                'total': self.total,
+                'below_black_pct': below / self.total * 100.0,
+                'display_clipped_pct': clipped / self.total * 100.0,
+                'sensor_saturated_pct': sensor_sat,
+                'sensor_max': sensor_max,
+            }
+        return compute_saturation_stats(self.samples if self.samples is not None else np.empty(0),
+                                        black, white, sensor_max)
+
+    def percentile_limits(self, low_pct: float, high_pct: float) -> tuple[float, float] | None:
+        if self.total == 0:
+            return None
+        if self.cdf is not None:
+            lo_target = max(1, int(round(low_pct / 100.0 * self.total)))
+            hi_target = max(1, int(round(high_pct / 100.0 * self.total)))
+            lo = float(np.searchsorted(self.cdf, lo_target, side='left'))
+            hi = float(np.searchsorted(self.cdf, hi_target, side='left'))
+            return lo, hi
+        if self.samples is not None and self.samples.size > 0:
+            lo, hi = np.percentile(self.samples, [low_pct, high_pct])
+            return float(lo), float(hi)
+        return None
+
+
+def sample_layer_pixels(layer, scope: str = 'frame', roi_mask: np.ndarray | None = None) -> np.ndarray:
+    """Extract 1D finite float64 pixel samples (public helper kept compatible for tests & callers)."""
+    dist = _build_distribution(layer, scope=scope, roi_mask=roi_mask)
+    if dist.samples is not None:
+        return dist.samples
+    if dist.bincounts is not None:
+        vals = np.nonzero(dist.bincounts)[0]
+        return np.repeat(vals.astype(np.float64), dist.bincounts[vals])
+    return np.empty(0, dtype=np.float64)
+
+
+def _build_distribution(layer, *, scope: str = 'frame', roi_mask: np.ndarray | None = None,
+                        dims=None, data_revision: int = 0) -> _HistogramDistribution:
+    """Build an exact uint8/uint16 65536-bin CDF distribution or float sample distribution."""
+    dtype = np.dtype(layer.dtype)
+    use_u16_bins = (not layer.rgb) and dtype in (np.dtype('uint8'), np.dtype('uint16'))
+    n_bins = 256 if dtype == np.dtype('uint8') else 65536
+
+    if scope in ('frame', 'roi'):
+        raw = get_cached_2d_plane(layer, dims=dims, data_revision=data_revision)
         if layer.rgb and raw.ndim >= 3 and raw.shape[-1] in (3, 4):
             raw = raw[..., :3].mean(axis=-1)
-        if scope == 'roi' and roi_mask is not None:
-            if roi_mask.shape == raw.shape[:2]:
-                values = raw[roi_mask]
-            else:
-                values = np.empty(0, dtype=np.float64)
+        if scope == 'roi':
+            if roi_mask is None or roi_mask.shape != raw.shape[:2]:
+                return _HistogramDistribution(0, None, None, np.empty(0, dtype=np.float64))
+            vals = raw[roi_mask]
         else:
-            values = raw.ravel()
-    else:
-        data = layer.data[0] if layer.multiscale else layer.data
-        spatial = 3 if layer.rgb else 2
-        if data.size <= _MAX_STACK_ELEMENTS or data.ndim <= spatial:
-            arr = np.asarray(data)
-            if layer.rgb and arr.ndim >= 3 and arr.shape[-1] in (3, 4):
-                arr = arr[..., :3].mean(axis=-1)
-            values = arr.ravel()
-        else:
-            lead_shape = data.shape[:-spatial]
-            total_planes = int(np.prod(lead_shape))
-            indices = np.linspace(0, total_planes - 1, min(_MAX_STACK_SLICES, total_planes), dtype=int)
-            chunks = []
-            for flat_idx in indices:
-                multi = np.unravel_index(int(flat_idx), lead_shape)
-                plane = np.asarray(data[multi])
-                if layer.rgb and plane.ndim >= 3 and plane.shape[-1] in (3, 4):
-                    plane = plane[..., :3].mean(axis=-1)
-                chunks.append(plane.ravel())
-            values = np.concatenate(chunks) if chunks else np.empty(0, dtype=np.float64)
+            vals = raw.ravel()
+        if use_u16_bins:
+            counts = np.bincount(vals.astype(np.uint16, copy=False), minlength=n_bins).astype(np.int64)
+            cdf = np.cumsum(counts, dtype=np.int64)
+            return _HistogramDistribution(int(cdf[-1]), counts, cdf, None)
+        arr_f = np.asarray(vals, dtype=np.float64)
+        arr_f = arr_f[np.isfinite(arr_f)]
+        return _HistogramDistribution(int(arr_f.size), None, None, arr_f)
 
-    arr_f = np.asarray(values, dtype=np.float64)
-    if arr_f.size == 0:
-        return arr_f
-    return arr_f[np.isfinite(arr_f)]
+    # Stack scope: 'stack' (sampled if large) or 'stack_exact' (all planes)
+    exact = scope == 'stack_exact'
+    data = layer.data[0] if layer.multiscale else layer.data
+    spatial = 3 if layer.rgb else 2
+    if data.ndim <= spatial:
+        return _build_distribution(layer, scope='frame', dims=dims, data_revision=data_revision)
+
+    lead_shape = data.shape[:-spatial]
+    total_planes = int(np.prod(lead_shape))
+    if exact or data.size <= _MAX_STACK_ELEMENTS:
+        indices = range(total_planes)
+        sampled_planes = total_planes
+    else:
+        indices = np.linspace(0, total_planes - 1, min(_MAX_STACK_SLICES, total_planes), dtype=int)
+        sampled_planes = len(indices)
+
+    if use_u16_bins:
+        counts = np.zeros(n_bins, dtype=np.int64)
+        for flat_idx in indices:
+            multi = np.unravel_index(int(flat_idx), lead_shape)
+            plane = np.asarray(data[multi])
+            counts += np.bincount(plane.ravel().astype(np.uint16, copy=False), minlength=n_bins)
+        cdf = np.cumsum(counts, dtype=np.int64)
+        return _HistogramDistribution(int(cdf[-1]), counts, cdf, None,
+                                      sampled_planes=sampled_planes, total_planes=total_planes)
+
+    chunks = []
+    for flat_idx in indices:
+        multi = np.unravel_index(int(flat_idx), lead_shape)
+        plane = np.asarray(data[multi])
+        if layer.rgb and plane.ndim >= 3 and plane.shape[-1] in (3, 4):
+            plane = plane[..., :3].mean(axis=-1)
+        f = np.asarray(plane.ravel(), dtype=np.float64)
+        chunks.append(f[np.isfinite(f)])
+    cat = np.concatenate(chunks) if chunks else np.empty(0, dtype=np.float64)
+    return _HistogramDistribution(int(cat.size), None, None, cat,
+                                  sampled_planes=sampled_planes, total_planes=total_planes)
 
 
 def compute_saturation_stats(values: np.ndarray, black: float, white: float,
@@ -186,11 +287,8 @@ def _build_display_colormap(base_cmap: Colormap, *, invert: bool, saturation_war
     if invert:
         colors[:, :3] = colors[::-1, :3]
     if saturation_warning:
-        # Below black point -> crisp blue; display clipped (>= white) -> bright red.
         colors[0] = np.array([0.12, 0.42, 1.0, 1.0], dtype=np.float32)
         colors[-1] = np.array([1.0, 0.14, 0.14, 1.0], dtype=np.float32)
-        # If true sensor saturation falls inside or at the top of the display window,
-        # highlight sensor-saturated intensities in distinct magenta.
         black, white = contrast_limits
         if sensor_max is not None and white > black and black < sensor_max <= white:
             frac = (sensor_max - black) / (white - black)
@@ -206,24 +304,29 @@ class ContrastPlot(QLabel):
     zoom_changed = Signal()
     stats_updated = Signal(dict)
 
-    def __init__(self, layer, parent=None, *, roi_mask_provider=None):
+    def __init__(self, layer, parent=None, *, roi_mask_provider=None, dims_provider=None):
         super().__init__(parent)
         self.layer = layer
         self._roi_mask_provider = roi_mask_provider
+        self._dims_provider = dims_provider
         self._render_timer = QTimer(self)
         self._render_timer.setSingleShot(True)
         self._render_timer.timeout.connect(self._render)
         self._drag_index = None
         self._drag_domain = None
         self._log_scale = False
-        self._scope = 'frame'  # 'frame' | 'stack' | 'roi'
+        self._scope = 'frame'  # 'frame' | 'stack' | 'stack_exact' | 'roi'
         self._saturation_warning = False
+        self._dist_dirty = True
+        self._dist_key = None
+        self._distribution: _HistogramDistribution | None = None
         self._hist_cache_key = None
         self._hist_counts = None
         self._hist_edges = None
-        self._cached_samples = None
-        self._samples_key = None
         self._last_stats = None
+        self._generation = 0
+        self._data_revision = 0
+        self.compute_calls = 0  # Observable counter for performance regression tests
         self.setFixedHeight(114)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -245,9 +348,9 @@ class ContrastPlot(QLabel):
         return self._scope
 
     def set_scope(self, scope: str):
-        if scope in ('frame', 'stack', 'roi') and scope != self._scope:
+        if scope in ('frame', 'stack', 'stack_exact', 'roi') and scope != self._scope:
             self._scope = scope
-            self.invalidate_histogram()
+            self.invalidate_histogram(bump_revision=False)
             self.request_render()
 
     def set_saturation_warning(self, enabled: bool):
@@ -256,40 +359,40 @@ class ContrastPlot(QLabel):
             self._saturation_warning = enabled
             self.request_render()
 
-    def invalidate_histogram(self):
+    def invalidate_histogram(self, *, bump_revision: bool = False):
+        if bump_revision:
+            self._data_revision += 1
+            PLANE_CACHE.invalidate_layer(id(self.layer))
+        self._dist_dirty = True
         self._hist_cache_key = None
-        self._samples_key = None
+        self._generation += 1
 
-    def _current_samples(self) -> np.ndarray:
+    def _current_distribution(self) -> _HistogramDistribution:
+        dims = self._dims_provider() if self._dims_provider is not None else None
         roi_mask = None
         roi_id = None
         if self._scope == 'roi' and self._roi_mask_provider is not None:
             roi_mask, roi_id = self._roi_mask_provider(self.layer)
-        try:
-            sliced = getattr(self.layer._slice, 'image', None)
-            slice_id = id(sliced.raw) if sliced is not None and sliced.raw is not None else None
-        except Exception:
-            slice_id = None
-        key = (self._scope, slice_id, id(self.layer.data), roi_id)
-        if key != self._samples_key or self._cached_samples is None:
-            self._cached_samples = sample_layer_pixels(self.layer, self._scope, roi_mask)
-            self._samples_key = key
+        step = tuple(dims.current_step) if dims is not None else ()
+        key = (self._scope, step, id(self.layer.data), self._data_revision, roi_id)
+        if self._dist_dirty or key != self._dist_key or self._distribution is None:
+            self.compute_calls += 1
+            self._distribution = _build_distribution(
+                self.layer, scope=self._scope, roi_mask=roi_mask,
+                dims=dims, data_revision=self._data_revision,
+            )
+            self._dist_key = key
+            self._dist_dirty = False
             self._hist_cache_key = None
-        return self._cached_samples
+        return self._distribution
 
     def _compute_histogram(self, lo: float, hi: float, bins: int = 128):
-        samples = self._current_samples()
-        key = (self._samples_key, round(float(lo), 9), round(float(hi), 9), bins)
+        dist = self._current_distribution()
+        key = (self._dist_key, round(float(lo), 9), round(float(hi), 9), bins)
         if key != self._hist_cache_key:
-            if samples.size > 0 and hi > lo:
-                counts, edges = np.histogram(samples, bins=bins, range=(float(lo), float(hi)))
-            else:
-                counts = np.zeros(bins, dtype=np.int64)
-                edges = np.linspace(float(lo), float(hi), bins + 1)
-            self._hist_counts = counts
-            self._hist_edges = edges
+            self._hist_counts, self._hist_edges = dist.histogram_in_domain(lo, hi, bins=bins)
             self._hist_cache_key = key
-        return self._hist_counts, self._hist_edges, samples
+        return self._hist_counts, self._hist_edges, dist
 
     def _plot_rect(self):
         return QRectF(7, 9, max(1, self.width() - 14), self.height() - 32)
@@ -324,9 +427,13 @@ class ContrastPlot(QLabel):
 
     # Keep Qt's paint path native. On Windows, PySide can crash resolving a
     # Python paintEvent override while the channel cards are being replaced.
-    def request_render(self):
+    def request_render(self, delay_ms: int = 0):
         if self.isVisible():
-            self._render_timer.start(0)
+            if delay_ms > 0:
+                if not self._render_timer.isActive():
+                    self._render_timer.start(delay_ms)
+            else:
+                self._render_timer.start(0)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -344,6 +451,7 @@ class ContrastPlot(QLabel):
     def _render(self):
         if not self.isVisible() or self.size().isEmpty():
             return
+        gen = self._generation
         ratio = self.devicePixelRatioF()
         pixmap = QPixmap(self.size() * ratio)
         pixmap.setDevicePixelRatio(ratio)
@@ -353,7 +461,8 @@ class ContrastPlot(QLabel):
             self._draw_curve(painter)
         finally:
             painter.end()
-        self.setPixmap(pixmap)
+        if gen == self._generation:
+            self.setPixmap(pixmap)
 
     def _draw_curve(self, painter):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -368,10 +477,9 @@ class ContrastPlot(QLabel):
         grid.setAlpha(55)
         painter.fillRect(rect, background)
 
-        # Draw real grayscale intensity histogram behind the transfer curve.
-        counts, edges, samples = self._compute_histogram(lo, hi, bins=128)
+        counts, edges, dist = self._compute_histogram(lo, hi, bins=128)
         sensor_max = _sensor_saturation_threshold(self.layer)
-        stats = compute_saturation_stats(samples, black, white, sensor_max)
+        stats = dist.saturation_stats(black, white, sensor_max)
         if stats != self._last_stats:
             self._last_stats = stats
             self.stats_updated.emit(stats)
@@ -410,7 +518,7 @@ class ContrastPlot(QLabel):
                     else:
                         painter.setBrush(hist_fill)
                     painter.drawRect(QRectF(bx, by, max(1.0, bin_w + 0.35), bh))
-        elif self._scope == 'roi' and samples.size == 0:
+        elif self._scope == 'roi' and dist.total == 0:
             hint = QColor(text)
             hint.setAlpha(130)
             painter.setPen(hint)
@@ -460,15 +568,19 @@ class ContrastPlot(QLabel):
                 QPointF(x - 5, rect.top() - 4), QPointF(x + 5, rect.top() - 4), QPointF(x, rect.top() + 6),
             ]))
 
-        # Subtle mode tag inside plot top-right ("Log" / "Lin")
+        # Mode & stack-sampling tag inside plot top-right
         font = painter.font()
         font.setPointSizeF(max(7.0, font.pointSizeF() - 1))
         painter.setFont(font)
         tag = 'Log' if self._log_scale else 'Lin'
+        if self._scope == 'stack' and dist.sampled_planes and dist.total_planes and dist.sampled_planes < dist.total_planes:
+            tag = f'~{dist.sampled_planes}/{dist.total_planes} · {tag}'
+        elif self._scope == 'stack_exact' and dist.total_planes:
+            tag = f'Exact({dist.total_planes}) · {tag}'
         tag_color = QColor(text)
         tag_color.setAlpha(140)
         painter.setPen(tag_color)
-        painter.drawText(QRectF(rect.right() - 26, rect.top() + 2, 24, 13), Qt.AlignmentFlag.AlignRight, tag)
+        painter.drawText(QRectF(rect.left() + 4, rect.top() + 2, rect.width() - 8, 13), Qt.AlignmentFlag.AlignRight, tag)
 
         # Axis labels
         painter.setPen(text)
@@ -556,10 +668,12 @@ class ContrastPlot(QLabel):
 class ChannelControls(QFrame):
     copy_requested = Signal(object)
 
-    def __init__(self, layer, presentation, parent=None, *, roi_mask_provider=None):
+    def __init__(self, layer, presentation, parent=None, *, roi_mask_provider=None, dims_provider=None,
+                 is_playing_provider=None):
         super().__init__(parent)
         self.layer = layer
         self.presentation = presentation
+        self._is_playing_provider = is_playing_provider
         self._updating_colormap = False
         if layer not in _INITIAL_STATE:
             _INITIAL_STATE[layer] = {
@@ -639,7 +753,7 @@ class ChannelControls(QFrame):
             self.limit_fields.append(field)
         body_layout.addLayout(limits)
 
-        self.plot = ContrastPlot(layer, roi_mask_provider=roi_mask_provider)
+        self.plot = ContrastPlot(layer, roi_mask_provider=roi_mask_provider, dims_provider=dims_provider)
         self.plot.set_log_scale(flags['log'])
         self.plot.set_scope(flags['scope'])
         self.plot.set_saturation_warning(flags['saturation'])
@@ -670,9 +784,10 @@ class ChannelControls(QFrame):
 
         self.scope_combo = QComboBox()
         self.scope_combo.setAccessibleName('Histogram scope')
-        self.scope_combo.setToolTip('Histogram sampling scope: Current Frame, Entire Stack, or Selected ROI')
+        self.scope_combo.setToolTip('Histogram sampling scope: Current Frame, Stack (fast sampled or exact), or Selected ROI')
         self.scope_combo.addItem('Frame', 'frame')
         self.scope_combo.addItem('Stack', 'stack')
+        self.scope_combo.addItem('Stack (Exact)', 'stack_exact')
         self.scope_combo.addItem('ROI', 'roi')
         idx = self.scope_combo.findData(flags['scope'])
         if idx >= 0:
@@ -750,17 +865,25 @@ class ChannelControls(QFrame):
         self.layer.events.gamma.connect(self._sync_gamma)
         self.layer.events.opacity.connect(self._sync_opacity)
         self.layer.events.colormap.connect(self._sync_colormap)
-        self.layer.events.set_data.connect(self._on_slice_or_data)
+        self.layer.events.data.connect(self._on_data_replaced)
+        self.layer.events.set_data.connect(self._on_slice_updated)
         self.refresh_title()
         self._sync_limits()
 
-    def _on_slice_or_data(self, event=None):
-        self.plot.invalidate_histogram()
-        self.plot.request_render()
+    def _on_data_replaced(self, event=None):
+        """Static or in-place layer.data update -> bump revision & schedule coalesced refresh."""
+        self.plot.invalidate_histogram(bump_revision=True)
+        self.plot.request_render(delay_ms=40)
 
-    def refresh_histogram(self):
-        self.plot.invalidate_histogram()
-        self.plot.request_render()
+    def _on_slice_updated(self, event=None):
+        """Slice changed -> mark dirty only and coalesce refresh (throttled during playback)."""
+        self.plot.invalidate_histogram(bump_revision=False)
+        playing = bool(self._is_playing_provider and self._is_playing_provider())
+        self.plot.request_render(delay_ms=120 if playing else 40)
+
+    def refresh_histogram(self, *, immediate: bool = False):
+        self.plot.invalidate_histogram(bump_revision=False)
+        self.plot.request_render(delay_ms=0 if immediate else 40)
 
     def _toggle_log(self, checked):
         _DISPLAY_FLAGS[self.layer]['log'] = bool(checked)
@@ -824,10 +947,11 @@ class ChannelControls(QFrame):
         self.sat_label.show()
 
     def apply_percentile(self, low_pct: float, high_pct: float):
-        samples = self.plot._current_samples()
-        if samples.size == 0:
+        dist = self.plot._current_distribution()
+        limits = dist.percentile_limits(low_pct, high_pct)
+        if limits is None:
             return
-        lo, hi = np.percentile(samples, [low_pct, high_pct])
+        lo, hi = limits
         if not np.isfinite(lo) or not np.isfinite(hi):
             return
         if hi <= lo:
@@ -968,7 +1092,6 @@ class ChannelControls(QFrame):
         steps = 0
         page = _SCROLL_TICKS
         if np.isfinite(width) and travel > 0:
-            # The page step gives the thumb the same proportion as the visible range.
             page = min(_SCROLL_TICKS - 1, max(1, round(span / width * _SCROLL_TICKS)))
             steps = _SCROLL_TICKS - page
         self._pan_range = (lower, upper, span)
@@ -983,7 +1106,6 @@ class ChannelControls(QFrame):
         lower, upper, span = self._pan_range
         fraction = value / self.pan_bar.maximum()
         left = lower + (upper - lower - span) * fraction
-        # At higher intensities a deeply zoomed span can be smaller than one float step.
         left = min(left, np.nextafter(upper, lower))
         right = min(upper, max(left + span, np.nextafter(left, upper)))
         self.plot._set_domain(left, right)
@@ -1001,7 +1123,6 @@ class ChannelControls(QFrame):
 
     def _sync_colormap(self, event=None):
         if not self._updating_colormap:
-            # User or code changed colormap explicitly -> store as base and re-apply modifiers.
             _BASE_COLORMAPS[self.layer] = self.layer.colormap
             flags = _DISPLAY_FLAGS.get(self.layer, {})
             if flags.get('invert') or flags.get('saturation'):
@@ -1017,7 +1138,8 @@ class ChannelControls(QFrame):
         self.layer.events.gamma.disconnect(self._sync_gamma)
         self.layer.events.opacity.disconnect(self._sync_opacity)
         self.layer.events.colormap.disconnect(self._sync_colormap)
-        self.layer.events.set_data.disconnect(self._on_slice_or_data)
+        self.layer.events.data.disconnect(self._on_data_replaced)
+        self.layer.events.set_data.disconnect(self._on_slice_updated)
         self.colormap.disconnect_widget_controls()
 
 
@@ -1026,14 +1148,16 @@ class LutPanel(QScrollArea):
 
     copy_requested = Signal(object)
 
-    def __init__(self, parent=None, *, roi_mask_provider=None):
+    def __init__(self, parent=None, *, roi_mask_provider=None, dims_provider=None, is_playing_provider=None):
         super().__init__(parent)
         self._roi_mask_provider = roi_mask_provider
+        self._dims_provider = dims_provider
+        self._is_playing_provider = is_playing_provider
         self.setWidgetResizable(True)
         self.setFrameShape(QFrame.Shape.NoFrame)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.setMinimumHeight(160)
-        self.setMinimumWidth(300)
+        self.setMinimumWidth(210)
         contents = QWidget()
         self._layout = QVBoxLayout(contents)
         self._layout.setContentsMargins(7, 4, 7, 6)
@@ -1052,9 +1176,9 @@ class LutPanel(QScrollArea):
         for card in self.cards.values():
             card.plot._roi_mask_provider = provider
 
-    def refresh_histograms(self):
+    def refresh_histograms(self, *, immediate: bool = False):
         for card in self.cards.values():
-            card.refresh_histogram()
+            card.refresh_histogram(immediate=immediate)
 
     def set_layers(self, layers, *, retained=()):
         layers = tuple(layers)
@@ -1070,11 +1194,17 @@ class LutPanel(QScrollArea):
         for layer in layers:
             card = self.cards.get(layer) or self._inactive.pop(layer, None)
             if card is None:
-                card = ChannelControls(layer, presentations[layer], roi_mask_provider=self._roi_mask_provider)
+                card = ChannelControls(
+                    layer, presentations[layer],
+                    roi_mask_provider=self._roi_mask_provider,
+                    dims_provider=self._dims_provider,
+                    is_playing_provider=self._is_playing_provider,
+                )
                 card.copy_requested.connect(self.copy_requested.emit)
                 card.header.setChecked(self._expanded.get(layer, True))
             else:
                 card.plot._roi_mask_provider = self._roi_mask_provider
+                card.plot._dims_provider = self._dims_provider
                 card.refresh_title(presentations[layer])
             if changed:
                 self.cards[layer] = card
@@ -1083,8 +1213,6 @@ class LutPanel(QScrollArea):
         if changed:
             self.verticalScrollBar().setValue(0)
 
-        # Retain only recent, still-open channels. Closing a document or
-        # restoring napari must release its controls and signal connections.
         recent = [layer for layer in self._inactive if layer in retained][-_MAX_INACTIVE_CARDS:]
         for layer in tuple(self._inactive):
             if layer not in recent:

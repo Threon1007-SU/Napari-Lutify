@@ -12,11 +12,12 @@ from napari.layers.shapes._shapes_utils import rdp
 from napari.settings import get_settings
 from napari.utils.notifications import show_warning
 from napari.utils.theme import get_theme
-from qtpy.QtCore import QEvent, QObject, QPointF, QSize, Qt, QTimer, Signal
-from qtpy.QtGui import QPainterPath, QPolygonF
+from qtpy.QtCore import QEvent, QObject, QPoint, QPointF, QSize, Qt, QTimer, Signal
+from qtpy.QtGui import QColor, QPainterPath, QPolygonF
 from qtpy.QtWidgets import (
-    QApplication, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout,
-    QGridLayout, QHBoxLayout, QInputDialog, QMenu, QSpinBox, QToolButton, QWidget,
+    QAbstractButton, QApplication, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
+    QFormLayout, QGridLayout, QHBoxLayout, QInputDialog, QMenu, QSizePolicy, QSpinBox,
+    QToolButton, QWidget,
 )
 from skimage.measure import find_contours
 from skimage.segmentation import flood
@@ -24,7 +25,7 @@ from vispy.scene import Node
 from vispy.scene.visuals import Line
 
 from ._fluorescence import ProfileDialog, _region, area_samples, channel_means, line_profile, mean_label
-from ._icons import tool_icon
+from ._icons import corner_badge_icon, stateful_tool_icon, tool_icon
 from ._reader import PLUGIN_NAME, lutify_metadata
 
 
@@ -90,6 +91,147 @@ _TOOL_GROUPS = {
     }),
 }
 _SPLIT_GROUPS = ('line', 'lasso')
+_TOOLBAR_ORDER = (
+    'select', 'line', 'lasso', 'rectangle', 'ellipse', 'wand',
+    'crop', 'angle', 'counter', 'text', 'brush', 'eyedropper',
+)
+_LONG_PRESS_MS = 350
+_CORNER_HIT_SIZE = 14
+_TOOL_BUTTON_HEIGHT = 32
+_TOOL_ICON_SIZE = 18
+_GRID_REFLOW_WIDTH = 237
+
+
+class _CornerBadgeButton(QToolButton):
+    """Independent 14x14 bottom-right corner trigger carrying a native 5x5 triangle QPixmap."""
+
+    def __init__(self, parent_tool: '_SubtoolButton', label: str):
+        super().__init__(parent_tool)
+        self._parent_tool = parent_tool
+        self.setObjectName('lutifySubtoolCorner')
+        self.setAccessibleName(f'{label} options')
+        self.setToolTip(f'Show {label} tools')
+        self.setFixedSize(_CORNER_HIT_SIZE, _CORNER_HIT_SIZE)
+        self.setIconSize(QSize(_CORNER_HIT_SIZE, _CORNER_HIT_SIZE))
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setStyleSheet(
+            'QToolButton#lutifySubtoolCorner { background: transparent; border: none; padding: 0; margin: 0; }'
+        )
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.isEnabled():
+            self._parent_tool._open_subtool_menu(toggle_if_open=True)
+            event.accept()
+            return
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        event.accept()
+
+
+class _SubtoolButton(QToolButton):
+    """Uniform 32px-tall toolbar button with 350ms long-press, corner badge, and Down-key menu.
+
+    Uses only native Qt painting and QPixmap icons (no Python paintEvent override).
+    """
+
+    def __init__(self, label: str, *, has_subtools: bool = True, parent=None):
+        super().__init__(parent)
+        self._has_subtools = bool(has_subtools)
+        self._menu_opened_on_press = False
+        self._corner_normal_icon = None
+        self._corner_checked_icon = None
+
+        self.setAccessibleName(label)
+        self.setCheckable(True)
+        self.setFixedHeight(_TOOL_BUTTON_HEIGHT)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setIconSize(QSize(_TOOL_ICON_SIZE, _TOOL_ICON_SIZE))
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+
+        self._press_timer = QTimer(self)
+        self._press_timer.setSingleShot(True)
+        self._press_timer.timeout.connect(self._on_long_press)
+
+        self.corner_button: _CornerBadgeButton | None = (
+            _CornerBadgeButton(self, label) if self._has_subtools else None
+        )
+        self.toggled.connect(self._sync_corner_icon)
+
+    def set_corner_icons(self, normal_icon, checked_icon):
+        self._corner_normal_icon = normal_icon
+        self._corner_checked_icon = checked_icon
+        self._sync_corner_icon()
+
+    def _sync_corner_icon(self, _checked=None):
+        if self.corner_button is None:
+            return
+        icon = self._corner_checked_icon if self.isChecked() else self._corner_normal_icon
+        if icon is not None:
+            self.corner_button.setIcon(icon)
+
+    def _open_subtool_menu(self, *, toggle_if_open: bool = False):
+        menu = self.menu()
+        if menu is None or not self.isEnabled():
+            return
+        if toggle_if_open and menu.isVisible():
+            menu.close()
+            return
+        menu.popup(self.mapToGlobal(QPoint(0, self.height() + 2)))
+
+    def _on_long_press(self):
+        if self.isEnabled() and self.isDown() and self._has_subtools and self.menu() is not None:
+            self._menu_opened_on_press = True
+            self.setDown(False)
+            self._open_subtool_menu()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.corner_button is not None:
+            self.corner_button.move(
+                max(0, self.width() - _CORNER_HIT_SIZE),
+                max(0, self.height() - _CORNER_HIT_SIZE),
+            )
+            self.corner_button.raise_()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.EnabledChange and self.corner_button is not None:
+            self.corner_button.setEnabled(self.isEnabled())
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._menu_opened_on_press = False
+            if self._has_subtools and self.menu() is not None and self.isEnabled():
+                self._press_timer.start(_LONG_PRESS_MS)
+            QAbstractButton.mousePressEvent(self, event)
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._press_timer.isActive() and not self.rect().contains(event.position().toPoint()):
+            self._press_timer.stop()
+        QAbstractButton.mouseMoveEvent(self, event)
+
+    def mouseReleaseEvent(self, event):
+        self._press_timer.stop()
+        if event.button() == Qt.MouseButton.LeftButton and self._menu_opened_on_press:
+            self._menu_opened_on_press = False
+            self.setDown(False)
+            event.accept()
+            return
+        QAbstractButton.mouseReleaseEvent(self, event)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Down and self._has_subtools and self.menu() is not None:
+            self._open_subtool_menu()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 _LASSO_TOOLS = set(_TOOL_GROUPS['lasso'][2])
 _LINE_TWO_POINT_TOOLS = {'ruler', 'line_mean', 'profile', 'kymograph', 'text_arrow'}
 _POLYLINE_TOOLS = {'polyline'}
@@ -450,7 +592,7 @@ class MeasurementOverlay(QObject):
     brush_tool_requested = Signal(str)                 # 'paint' | 'erase' | 'fill'
     eyedropper_sampled = Signal(object, object, str)   # (measured_tile, point_yx, mode)
 
-    def __init__(self, canvas, viewer, settings, toolbar):
+    def __init__(self, canvas, viewer, settings, toolbar, settings_host=None):
         super().__init__(toolbar)
         self.canvas = canvas
         self.viewer = viewer
@@ -506,25 +648,26 @@ class MeasurementOverlay(QObject):
         self._profile_trace = None
         self._split_buttons = []
         self._toolbar_widgets = []
+        self._toolbar = toolbar
+        self._settings_host = settings_host
+        self._toolbar_columns = 6
 
-        # Rebuild toolbar into a tidy 2-row QGridLayout while keeping select_button at itemAt(0)
+        # Rebuild toolbar into a responsive 6x2 / 4x3 equal-width QGridLayout
+        # keeping select_button strictly at layout().itemAt(0).
         old_layout = toolbar.layout()
         if old_layout is not None:
             QWidget().setLayout(old_layout)
-        grid = QGridLayout(toolbar)
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setHorizontalSpacing(2)
-        grid.setVerticalSpacing(2)
+        self._toolbar_grid = QGridLayout(toolbar)
+        self._toolbar_grid.setContentsMargins(0, 0, 0, 0)
+        self._toolbar_grid.setHorizontalSpacing(4)
+        self._toolbar_grid.setVerticalSpacing(4)
 
-        # Item 0: Select button (with long-press Single/Multi/Box menu)
-        self.select_button = QToolButton(toolbar)
+        # Item 0: Select button (with 350ms long-press, corner badge, and Down-key menu)
+        self.select_button = _SubtoolButton('Select', has_subtools=True, parent=toolbar)
         self.select_button.setObjectName('lutifySelectTool')
-        self.select_button.setAccessibleName('Select')
-        self.select_button.setToolTip('Select measurement lines or outlines (hold for Single/Multi/Box). Delete removes selection.')
-        self.select_button.setCheckable(True)
-        self.select_button.setFixedSize(30, 28)
-        self.select_button.setIconSize(QSize(16, 16))
-        self.select_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.select_button.setToolTip(
+            'Select measurement lines or outlines (hold, click corner, or press ↓ for Single/Multi/Box). Delete removes selection.'
+        )
         select_menu = QMenu(self.select_button)
         self.select_actions = {}
         for smode, stitle in _SELECT_MODES.items():
@@ -533,89 +676,54 @@ class MeasurementOverlay(QObject):
             act.setChecked(smode == self.select_mode)
             act.triggered.connect(lambda _c=False, m=smode: self._choose_select_mode(m))
         self.select_button.setMenu(select_menu)
-        self.select_button.setPopupMode(QToolButton.ToolButtonPopupMode.DelayedPopup)
         self.select_button.toggled.connect(self._toggle_selection)
-        grid.addWidget(self.select_button, 0, 0)
         self._toolbar_widgets.append(self.select_button)
 
-        # Row 0: Select, Line▾, Lasso▾, Rect, Ellipse, Brush, Wand, ⚙
-        # Row 1: Crop, Angle, Counter, Text, Eyedropper
-        placements = {
-            'line': (0, 1),
-            'lasso': (0, 2),
-            'rectangle': (0, 3),
-            'ellipse': (0, 4),
-            'brush': (0, 5),
-            'wand': (0, 6),
-            'crop': (1, 0),
-            'angle': (1, 1),
-            'counter': (1, 2),
-            'text': (1, 3),
-            'eyedropper': (1, 4),
-        }
-
         for group, (label, _icon, tools) in _TOOL_GROUPS.items():
-            row_i, col_i = placements[group]
-            is_split = group in _SPLIT_GROUPS
-            if is_split:
-                pair = QWidget(toolbar)
-                pair_layout = QHBoxLayout(pair)
-                pair_layout.setContentsMargins(0, 0, 0, 0)
-                pair_layout.setSpacing(0)
-                parent_w = pair
-            else:
-                pair = None
-                parent_w = toolbar
-
-            button = self.tool_buttons[group] = QToolButton(parent_w)
+            has_subtools = len(tools) > 1
+            button = self.tool_buttons[group] = _SubtoolButton(label, has_subtools=has_subtools, parent=toolbar)
             button.setObjectName(f'lutify{label.replace(" ", "")}Tool')
-            button.setAccessibleName(label)
-            button.setCheckable(True)
-            button.setFixedSize(28, 28)
-            button.setIconSize(QSize(16, 16))
-            button.setCursor(Qt.CursorShape.PointingHandCursor)
-            if is_split:
-                button.setProperty('splitTool', True)
-            menu = QMenu(button)
-            button.setMenu(menu)
-            button.setPopupMode(QToolButton.ToolButtonPopupMode.DelayedPopup)
             self.selected_tools[group] = next(iter(tools))
             button.clicked.connect(lambda checked, name=group:
                                    self._activate(self.selected_tools[name] if checked else None))
-            for mode, title in tools.items():
-                action = self.tool_actions[mode] = menu.addAction(title)
-                action.setCheckable(mode not in ('wand_settings', 'count_category', 'rect_fixed', 'circle_fixed'))
-                action.triggered.connect(lambda _checked=False, name=group, tool=mode: self._choose_tool(name, tool))
-
-            if is_split:
-                arrow = QToolButton(pair)
-                arrow.setArrowType(Qt.ArrowType.DownArrow)
-                arrow.setAccessibleName(f'{label} options')
-                arrow.setToolTip(f'Show {label} tools')
-                arrow.setCursor(Qt.CursorShape.PointingHandCursor)
-                arrow.setFixedSize(14, 28)
-                arrow.setProperty('splitTool', True)
-                arrow.setMenu(menu)
-                arrow.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-                pair_layout.addWidget(button)
-                pair_layout.addWidget(arrow)
-                self._split_buttons.append((pair, arrow))
-                grid.addWidget(pair, row_i, col_i)
-                self._toolbar_widgets.append(pair)
+            if has_subtools:
+                menu = QMenu(button)
+                button.setMenu(menu)
+                for mode, title in tools.items():
+                    action = self.tool_actions[mode] = menu.addAction(title)
+                    action.setCheckable(mode not in ('wand_settings', 'count_category', 'rect_fixed', 'circle_fixed'))
+                    action.triggered.connect(lambda _checked=False, name=group, tool=mode: self._choose_tool(name, tool))
+                self._split_buttons.append((button, button.corner_button))
             else:
-                grid.addWidget(button, row_i, col_i)
-                self._toolbar_widgets.append(button)
+                # Single-item tool (Angle): hide corner badge, still register action for programmatic triggers
+                mode, title = next(iter(tools.items()))
+                menu = QMenu(button)
+                action = self.tool_actions[mode] = menu.addAction(title)
+                action.setCheckable(True)
+                action.triggered.connect(lambda _checked=False, name=group, tool=mode: self._choose_tool(name, tool))
+            self._toolbar_widgets.append(button)
 
-        self.options = QToolButton(toolbar)
+        # Also track Select's corner button at the end of _split_buttons so _split_buttons[0] stays Line
+        self._split_buttons.append((self.select_button, self.select_button.corner_button))
+        self._ordered_tool_buttons = [
+            self.select_button if key == 'select' else self.tool_buttons[key]
+            for key in _TOOLBAR_ORDER
+        ]
+        self.set_toolbar_columns(6)
+
+        # Measurement Settings gear button (32x32 native SVG icon, moved to top bar)
+        gear_parent = settings_host if settings_host is not None else toolbar
+        self.options = QToolButton(gear_parent)
         self.options.setObjectName('lutifyMeasurementSettings')
-        self.options.setText('⚙')
-        self.options.setFixedSize(28, 28)
+        self.options.setFixedSize(_TOOL_BUTTON_HEIGHT, _TOOL_BUTTON_HEIGHT)
+        self.options.setIconSize(QSize(_TOOL_ICON_SIZE, _TOOL_ICON_SIZE))
         self.options.setToolTip('Measurement Settings')
         self.options.setAccessibleName('Measurement Settings')
         self.options.setCursor(Qt.CursorShape.PointingHandCursor)
-        grid.addWidget(self.options, 0, 7)
+        self.options.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        if settings_host is not None and settings_host.layout() is not None:
+            settings_host.layout().addWidget(self.options)
         self._toolbar_widgets.append(self.options)
-        grid.setColumnStretch(8, 1)
 
         self.menu = QMenu(self.options)
         self.menu.destroyed.connect(self._stop_updates)
@@ -654,6 +762,24 @@ class MeasurementOverlay(QObject):
         self.canvas.native.installEventFilter(self)
         self._draw()
 
+    def set_toolbar_columns(self, cols: int):
+        """Lay out the 12 tool buttons in equal-width 6x2 or 4x3 grid order."""
+        cols = 4 if cols <= 4 else 6
+        grid = self._toolbar_grid
+        while grid.count():
+            grid.takeAt(0)
+        for c in range(6):
+            grid.setColumnStretch(c, 1 if c < cols else 0)
+        for idx, btn in enumerate(self._ordered_tool_buttons):
+            grid.addWidget(btn, idx // cols, idx % cols)
+        self._toolbar_columns = cols
+
+    def reflow_toolbar(self, panel_width: int):
+        """Reflow between 6x2 (>= 237 px) and 4x3 (< 237 px) preserving exact tool order."""
+        desired = 4 if int(panel_width) < _GRID_REFLOW_WIDTH else 6
+        if desired != self._toolbar_columns:
+            self.set_toolbar_columns(desired)
+
     def set_roi_overlays(self, overlays: list[tuple[list[np.ndarray], str, str, bool]]):
         """Update ROI Manager contours rendered on the canvas.
 
@@ -664,22 +790,62 @@ class MeasurementOverlay(QObject):
 
     def _sync_tool_icons(self, event=None):
         theme = get_theme(self.viewer.theme)
-        self.select_button.setIcon(tool_icon('select', theme.icon.as_hex(), 16))
+        is_dark = QColor(theme.background.as_hex()).lightness() < 128
+        if is_dark:
+            icon_hex = '#D8DCE2'
+            hover_bg = '#393D44'
+            checked_bg = '#293E50'
+            checked_icon = '#93D4FF'
+            checked_border = '#4E82AE'
+            focus_border = '#93D4FF'
+            corner_hex = '#8E95A0'
+        else:
+            icon_hex = '#24272D'
+            hover_bg = '#E8EBEF'
+            checked_bg = '#E1F0FF'
+            checked_icon = '#005C9F'
+            checked_border = '#7CB8EE'
+            focus_border = '#005C9F'
+            corner_hex = '#707782'
+
+        corner_norm = corner_badge_icon(corner_hex, _CORNER_HIT_SIZE)
+        corner_chk = corner_badge_icon(checked_icon, _CORNER_HIT_SIZE)
+
+        self.select_button.setIcon(stateful_tool_icon('select', icon_hex, checked_icon, _TOOL_ICON_SIZE))
+        self.select_button.set_corner_icons(corner_norm, corner_chk)
         for name, (_, icon, _) in _TOOL_GROUPS.items():
-            self.tool_buttons[name].setIcon(tool_icon(icon, theme.icon.as_hex(), 16))
-        style = f'''
-            QToolButton {{ border: 1px solid transparent; border-radius: 4px; padding: 1px 2px; }}
-            QToolButton:enabled:hover {{ background: {theme.highlight.as_hex()}; }}
-            QToolButton:checked, QToolButton:enabled:pressed {{ background: {theme.current.as_hex()}; }}
-            QToolButton::menu-indicator {{
-                subcontrol-origin: border; subcontrol-position: bottom right;
-                width: 6px; height: 4px; right: 2px; bottom: 2px;
+            btn = self.tool_buttons[name]
+            btn.setIcon(stateful_tool_icon(icon, icon_hex, checked_icon, _TOOL_ICON_SIZE))
+            btn.set_corner_icons(corner_norm, corner_chk)
+        self.options.setIcon(tool_icon('settings_gear', icon_hex, _TOOL_ICON_SIZE))
+
+        btn_style = f'''
+            QToolButton {{
+                background: transparent;
+                border: 1px solid transparent;
+                border-radius: 5px;
+                padding: 0px;
+                margin: 0px;
             }}
-            QToolButton[splitTool="true"]::menu-indicator {{ image: none; width: 0; }}
+            QToolButton:enabled:hover {{
+                background: {hover_bg};
+                border: 1px solid transparent;
+            }}
+            QToolButton:checked, QToolButton:enabled:pressed {{
+                background: {checked_bg};
+                border: 1px solid {checked_border};
+            }}
+            QToolButton:checked:hover {{
+                background: {checked_bg};
+                border: 1px solid {checked_border};
+            }}
+            QToolButton:enabled:focus {{
+                border: 1px solid {focus_border};
+            }}
+            QToolButton::menu-indicator {{ image: none; width: 0px; height: 0px; }}
         '''
-        for button in (self.select_button, *self.tool_buttons.values(), self.options,
-                       *(arrow for _, arrow in self._split_buttons)):
-            button.setStyleSheet(style)
+        for button in (*self._ordered_tool_buttons, self.options):
+            button.setStyleSheet(btn_style)
 
     def _choose_select_mode(self, mode):
         self.select_mode = mode
@@ -799,7 +965,10 @@ class MeasurementOverlay(QObject):
             button.setEnabled(bool(self.tiles))
             button.setChecked(self.active_tool in tools)
             current_sub = self.selected_tools[group]
-            button.setToolTip(f'{label}: {tools[current_sub]}\nHold to choose a tool. Esc cancels or exits.')
+            if len(tools) > 1:
+                button.setToolTip(f'{label}: {tools[current_sub]}\nHold, click corner, or press ↓ to choose a tool. Esc cancels or exits.')
+            else:
+                button.setToolTip(f'{label}: {tools[current_sub]}\nEsc cancels or exits.')
             for mode in tools:
                 if self.tool_actions[mode].isCheckable():
                     self.tool_actions[mode].setChecked(mode == current_sub)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
+from datetime import datetime
 import json
 import os
 from os.path import abspath, normcase
@@ -24,16 +25,17 @@ from napari.qt import QtViewer
 from napari.qt.threading import create_worker
 from napari.settings import get_plugin_settings
 from napari.utils.colormaps import Colormap
+from napari.utils.notifications import show_warning
 from napari.utils.theme import get_system_theme, get_theme
 from qtpy import QT6
 from qtpy.QtCore import QItemSelectionModel, QRectF, QSignalBlocker, QSize, Qt, QTimer
-from qtpy.QtGui import QPainter, QPalette, QPen
+from qtpy.QtGui import QColor, QPainter, QPalette, QPen
 from qtpy.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QComboBox, QDialog, QDialogButtonBox,
-    QDockWidget, QFileDialog, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QListWidget,
-    QListWidgetItem, QMenu, QMessageBox, QPushButton, QScrollArea, QStackedWidget, QStyle,
-    QStyledItemDelegate, QStyleOptionViewItem, QToolButton, QTreeWidget, QTreeWidgetItem,
-    QVBoxLayout, QWidget,
+    QDockWidget, QFileDialog, QFrame, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
+    QListWidget, QListWidgetItem, QMenu, QMessageBox, QPushButton, QScrollArea,
+    QSizePolicy, QStackedWidget, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
+    QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from ._colocalization import ColocalizationDialog
@@ -51,13 +53,17 @@ from ._lut_controls import (
 from ._measurement_results import MeasurementRecord, MeasurementResults, time_range_dialog
 from ._measurements import MeasurementOverlay, SuspendedMeasurements
 from ._montage import ChannelMontage, ImageTile, displayed_bounds
+from ._plane_cache import invalidate_layer_planes
 from ._processing import (
     PROCESS_SPECS, ProcessDialog, ProcessingHistoryDialog, build_history_entry,
-    execute_process_operation, transform_image_op,
+    cropped_layer_geometry, derived_layer_geometry, execute_process_operation,
+    slice_crop_lazy, transform_image_op,
 )
 from ._project import (
-    ProjectNotesDialog, VersionHistoryDialog, autosave_dir, list_recovery_snapshots,
-    load_recent_projects, pack_project, record_recent_project, resolve_project_files, save_project,
+    ProjectNotesDialog, VersionHistoryDialog, autosave_dir, cleanup_temp_files,
+    list_recovery_snapshots, load_recent_projects, pack_project, record_recent_project,
+    resolve_assets_dir, resolve_project_files, save_project, snapshot_project_state,
+    write_project_snapshot,
 )
 from ._reader import PLUGIN_NAME, apply_channel_override, get_reader, lutify_metadata, read_microscopy
 from ._roi_manager import (
@@ -67,8 +73,8 @@ from ._roi_manager import (
 )
 from ._segmentation import AnalyzeParticlesDialog, ModelSegmentationDialog, ThresholdDialog
 from ._timeseries import (
-    ExperimentalEvent, KymographDialog, TimeTracePanel, compute_kymograph,
-    extract_multi_roi_traces,
+    ExperimentalEvent, KymographDialog, TimeTracePanel, build_trace_extraction_plan,
+    compute_kymograph, extract_multi_roi_traces, iter_multi_roi_traces_from_plan,
 )
 from ._workflow import (
     HistoryManager, HistoryPanel, WorkflowDefinition, WorkflowEditorDialog,
@@ -208,6 +214,14 @@ class NapariLutify(QWidget):
         self._project_path: Path | None = None
         self._project_notes: str = ''
         self._dirty: bool = False
+        self._last_autosave_time: str | None = None
+        self._last_autosave_error: str | None = None
+        self._autosave_worker = None
+        self._autosave_cancelled = False
+        self._last_load_missing_assets: list[str] = []
+        self._partial_recovery: bool = False
+        self._trace_worker = None
+        self._trace_generation: int = 0
         self._session_autosave_path = autosave_dir() / f'autosave_{uuid.uuid4().hex[:10]}.lutify'
 
         self.roi_model = ROIManagerModel()
@@ -231,32 +245,95 @@ class NapariLutify(QWidget):
         self._hist_timer = QTimer(self)
         self._hist_timer.setSingleShot(True)
         self._hist_timer.timeout.connect(self._refresh_histograms)
+        self._playback_settle_timer = QTimer(self)
+        self._playback_settle_timer.setSingleShot(True)
+        self._playback_settle_timer.timeout.connect(self._on_playback_settled)
         self._autosave_timer = QTimer(self)
         self._autosave_timer.setInterval(60_000)
         self._autosave_timer.timeout.connect(self._run_autosave)
 
+        self.setObjectName('napariLutifyPanel')
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setMinimumWidth(210)
         panel = QVBoxLayout(self)
-        panel.setContentsMargins(10, 8, 10, 8)
-        panel.setSpacing(5)
-        toolbar = QHBoxLayout()
-        open_button = QPushButton('Open Images…')
-        open_button.clicked.connect(self._choose_files)
-        toolbar.addWidget(open_button, 1)
-        self.appearance = QComboBox()
+        panel.setContentsMargins(12, 10, 12, 10)
+        panel.setSpacing(0)
+
+        # Top Bar (32 px tall, 6 px spacing: Open Images [stretch=1], Appearance [134px / 32px icon < 309px], Gear [32x32])
+        self._top_bar = QWidget(self)
+        self._top_bar.setFixedHeight(32)
+        self._top_bar.setMinimumWidth(0)
+        toolbar = QHBoxLayout(self._top_bar)
+        toolbar.setContentsMargins(0, 0, 0, 0)
+        toolbar.setSpacing(6)
+
+        self.open_button = QPushButton('Open Images…', self._top_bar)
+        self.open_button.setObjectName('lutifyOpenImages')
+        self.open_button.setFixedHeight(32)
+        self.open_button.setMinimumWidth(0)
+        self.open_button.setIconSize(QSize(16, 16))
+        self.open_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.open_button.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.open_button.clicked.connect(self._choose_files)
+        toolbar.addWidget(self.open_button, 1)
+
+        self.appearance = QComboBox(self._top_bar)
+        self.appearance.setObjectName('lutifyAppearanceCombo')
         self.appearance.setAccessibleName('Appearance')
         self.appearance.setToolTip('Appearance')
+        self.appearance.setFixedHeight(32)
+        self.appearance.setMinimumWidth(0)
+        self.appearance.setMaximumWidth(134)
+        self.appearance.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.appearance.setFixedWidth(134)
         self.appearance.addItems(_APPEARANCES)
         self.appearance.activated.connect(self._set_appearance)
         toolbar.addWidget(self.appearance)
-        panel.addLayout(toolbar)
 
-        self.measurement_tools = QWidget()
+        self.appearance_icon_button = QToolButton(self._top_bar)
+        self.appearance_icon_button.setObjectName('lutifyAppearanceIcon')
+        self.appearance_icon_button.setAccessibleName('Appearance')
+        self.appearance_icon_button.setToolTip('Appearance')
+        self.appearance_icon_button.setFixedSize(32, 32)
+        self.appearance_icon_button.setIconSize(QSize(18, 18))
+        self.appearance_icon_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.appearance_icon_button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.appearance_icon_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self._appearance_menu = QMenu(self.appearance_icon_button)
+        self._appearance_actions = {}
+        for idx, label in enumerate(_APPEARANCES):
+            act = self._appearance_menu.addAction(label)
+            act.setCheckable(True)
+            act.triggered.connect(lambda _c=False, i=idx: self._set_appearance(i))
+            self._appearance_actions[label] = act
+        self.appearance_icon_button.setMenu(self._appearance_menu)
+        self.appearance_icon_button.hide()
+        toolbar.addWidget(self.appearance_icon_button)
+
+        self._settings_host = QWidget(self._top_bar)
+        self._settings_host.setFixedSize(32, 32)
+        settings_layout = QHBoxLayout(self._settings_host)
+        settings_layout.setContentsMargins(0, 0, 0, 0)
+        settings_layout.setSpacing(0)
+        toolbar.addWidget(self._settings_host)
+        self._top_bar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        panel.addWidget(self._top_bar)
+
+        panel.addSpacing(8)
+        self.measurement_tools = QWidget(self)
+        self.measurement_tools.setMinimumWidth(0)
         tools_layout = QHBoxLayout(self.measurement_tools)
         tools_layout.setContentsMargins(0, 0, 0, 0)
-        tools_layout.setSpacing(3)
-        tools_layout.addStretch(1)
+        tools_layout.setSpacing(4)
         panel.addWidget(self.measurement_tools)
+
+        panel.addSpacing(8)
+        self._toolbar_separator = QFrame(self)
+        self._toolbar_separator.setObjectName('lutifyToolbarSeparator')
+        self._toolbar_separator.setFrameShape(QFrame.Shape.HLine)
+        self._toolbar_separator.setFixedHeight(1)
+        panel.addWidget(self._toolbar_separator)
+        panel.addSpacing(8)
 
         self.file_list = QTreeWidget()
         self.file_list.setAccessibleName('Open image files and child layers')
@@ -281,6 +358,7 @@ class NapariLutify(QWidget):
         self.file_list.itemExpanded.connect(self._remember_file_expansion)
         self.file_list.itemCollapsed.connect(self._remember_file_expansion)
         panel.addWidget(self.file_list, 1)
+        panel.addSpacing(6)
 
         self.series_box = QComboBox()
         self.series_box.setToolTip('Select a series or field of view')
@@ -314,14 +392,20 @@ class NapariLutify(QWidget):
         self.history_panel.open_workflow_requested.connect(self._open_workflow_editor)
         panel.addWidget(self.history_panel)
 
+        panel.addSpacing(6)
         actions = QHBoxLayout()
+        actions.setSpacing(6)
         self.close_file_button = QPushButton('Close File')
+        self.close_file_button.setMinimumWidth(0)
+        self.close_file_button.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.close_file_button.clicked.connect(self._close_file)
         self.close_file_button.setEnabled(False)
-        actions.addWidget(self.close_file_button)
+        actions.addWidget(self.close_file_button, 1)
         restore_button = QPushButton('Restore napari')
+        restore_button.setMinimumWidth(0)
+        restore_button.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         restore_button.clicked.connect(self._close_browser)
-        actions.addWidget(restore_button)
+        actions.addWidget(restore_button, 1)
         panel.addLayout(actions)
 
         # Channel bar + utility actions (Compare, Magnifier, Time Trace, Fit to View)
@@ -369,6 +453,7 @@ class NapariLutify(QWidget):
         self.time_trace_panel.setMaximumHeight(280)
         self.time_trace_panel.frame_selected.connect(self._jump_to_time_frame)
         self.time_trace_panel.recompute_requested.connect(lambda: self._plot_roi_time_traces(self.roi_manager.selected_or_visible_ids()))
+        self.time_trace_panel.cancel_requested.connect(self._cancel_trace_extraction)
         self.time_trace_panel.close_requested.connect(self.time_trace_panel.hide)
         self.time_trace_panel.hide()
 
@@ -410,6 +495,21 @@ class NapariLutify(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         self._show_timer.start(0)
+        self._update_responsive_toolbar()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_responsive_toolbar()
+
+    def _update_responsive_toolbar(self):
+        w = self.width()
+        if w <= 0:
+            return
+        compact_appearance = w < 309
+        self.appearance.setVisible(not compact_appearance)
+        self.appearance_icon_button.setVisible(compact_appearance)
+        if self._running and hasattr(self, '_measurements'):
+            self._measurements.reflow_toolbar(w)
 
     def hideEvent(self, event):
         super().hideEvent(event)
@@ -451,7 +551,11 @@ class NapariLutify(QWidget):
         self._native_list.hide()
         self._native_controls.hide()
         self._native_controls_action.setVisible(False)
-        self.channel_controls = LutPanel(roi_mask_provider=self._active_roi_mask_for_layer)
+        self.channel_controls = LutPanel(
+            roi_mask_provider=self._active_roi_mask_for_layer,
+            dims_provider=lambda: self.viewer.dims,
+            is_playing_provider=lambda: bool(self._qt_viewer.dims.is_playing),
+        )
         self.channel_controls.copy_requested.connect(self._copy_channel_settings)
         self._editing_page = QScrollArea()
         self._editing_page.setFrameShape(QScrollArea.Shape.NoFrame)
@@ -486,7 +590,10 @@ class NapariLutify(QWidget):
                 self._current = key
                 self._groups[key].active_scene = series
         settings = get_plugin_settings(PLUGIN_NAME)
-        self._measurements = MeasurementOverlay(qt_viewer.canvas, self.viewer, settings.measurements, self.measurement_tools)
+        self._measurements = MeasurementOverlay(
+            qt_viewer.canvas, self.viewer, settings.measurements,
+            self.measurement_tools, settings_host=self._settings_host,
+        )
         suspended = getattr(qt_viewer, '_lutify_measurements', None)
         if suspended is not None:
             suspended.restore(self.viewer.layers, self._measurements, {
@@ -508,6 +615,8 @@ class NapariLutify(QWidget):
         for emitter, callback in self._subscriptions():
             emitter.connect(callback)
         self._apply_appearance()
+        self._sync_appearance()
+        self._update_responsive_toolbar()
         self._autosave_timer.start()
 
         target = self._membership.get(prior_active)
@@ -672,10 +781,23 @@ class NapariLutify(QWidget):
     def _on_dims_step_changed(self, event=None):
         if not self._running or self._sync:
             return
-        self._hist_timer.start(40)
+        # ChannelControls coalesces slice updates via layer.events.set_data so stepping
+        # never triggers duplicate histogram computations; only schedule a final-frame
+        # exact settle check while playback is active.
+        if hasattr(self, '_qt_viewer') and self._qt_viewer.dims.is_playing:
+            self._playback_settle_timer.start(160)
         t_val, _ = self._current_t_z()
         if t_val is not None and self.time_trace_panel.isVisible():
             self.time_trace_panel.set_current_frame(t_val)
+
+    def _on_playback_settled(self):
+        if not self._running or not hasattr(self, '_qt_viewer'):
+            return
+        if self._qt_viewer.dims.is_playing:
+            self._playback_settle_timer.start(160)
+            return
+        if hasattr(self, 'channel_controls'):
+            self.channel_controls.refresh_histograms()
 
     def _refresh_histograms(self):
         if self._running and hasattr(self, 'channel_controls'):
@@ -692,26 +814,48 @@ class NapariLutify(QWidget):
         else:
             self._status_readout.setText(f'Zoom: {zoom_pct}%')
 
-    def _on_canvas_hover(self, _tile_key, data_yx, _world_yx):
+    def _map_world_yx_to_layer_yx(self, layer, world_yx, fallback_yx: tuple[float, float]) -> tuple[int, int]:
+        """Map 2D world coordinates back to a specific channel's spatial pixel indices."""
+        try:
+            dims = self.viewer.dims
+            disp = dims.displayed[-2:]
+            world_pt = list(dims.point)
+            if len(world_pt) >= max(disp) + 1:
+                world_pt[disp[0]] = float(world_yx[0])
+                world_pt[disp[1]] = float(world_yx[1])
+                offset = dims.ndim - layer.ndim
+                if offset >= 0:
+                    local_world = world_pt[offset:]
+                    local_data = layer.world_to_data(local_world)
+                    ax_y = disp[0] - offset
+                    ax_x = disp[1] - offset
+                    if 0 <= ax_y < len(local_data) and 0 <= ax_x < len(local_data):
+                        return int(round(float(local_data[ax_y]))), int(round(float(local_data[ax_x])))
+        except Exception:
+            pass
+        return int(round(fallback_yx[0])), int(round(fallback_yx[1]))
+
+    def _on_canvas_hover(self, _tile_key, data_yx, world_yx):
         scene = self._scene
         if not self._running or scene is None or not scene.images:
             return
         y, x = float(data_yx[0]), float(data_yx[1])
         t_val, z_val = self._current_t_z()
+        dims = self.viewer.dims
         if self._magnifier is not None and self._magnifier.isVisible():
-            self._magnifier.update_from_layers(y, x, scene.images, t_index=t_val, z_index=z_val)
+            self._magnifier.update_from_layers(y, x, scene.images, t_index=t_val, z_index=z_val, dims=dims)
         if self._status_readout is not None:
             py_um, px_um = _layer_pixel_size_um(scene.images[0])
             if py_um and px_um:
                 pos_str = f'X: {x * px_um:.1f} µm   Y: {y * py_um:.1f} µm'
             else:
                 pos_str = f'X: {x:.1f} px   Y: {y:.1f} px'
-            iy, ix = int(round(y)), int(round(x))
             ch_parts = []
             for img in scene.images[:4]:
-                plane = extract_2d_plane(img, t_index=t_val, z_index=z_val)
+                plane = extract_2d_plane(img, t_index=t_val, z_index=z_val, dims=dims)
                 if img.rgb and plane.ndim == 3:
                     plane = plane[..., :3].mean(axis=-1)
+                iy, ix = self._map_world_yx_to_layer_yx(img, world_yx, (y, x))
                 if 0 <= iy < plane.shape[0] and 0 <= ix < plane.shape[1]:
                     ch_parts.append(f'{channel_presentation(img)[0]}: {float(plane[iy, ix]):.4g}')
             zoom_pct = int(round(self.viewer.scene.camera.zoom * 100.0))
@@ -730,7 +874,7 @@ class NapariLutify(QWidget):
         if roi is None:
             return None, None
         t_val, z_val = self._current_t_z()
-        plane = extract_2d_plane(layer, t_index=t_val, z_index=z_val)
+        plane = extract_2d_plane(layer, t_index=t_val, z_index=z_val, dims=self.viewer.dims)
         return roi.to_mask(plane.shape[:2]), (roi.roi_id, id(roi.points), id(roi.mask))
 
     # -----------------------------------------------------------------------
@@ -808,6 +952,7 @@ class NapariLutify(QWidget):
         self._measurements.set_roi_overlays(overlays)
 
     def _on_rois_changed(self):
+        self._invalidate_trace_worker()
         self._mark_dirty()
         self._sync_roi_overlays()
         self._refresh_histograms()
@@ -1000,13 +1145,16 @@ class NapariLutify(QWidget):
             if scene is None or not scene.images:
                 continue
             for img in scene.images:
-                raw = np.asarray(img.data[0] if img.multiscale else img.data)
-                cropped = transform_image_op(raw, mode='crop', crop_bounds=bounds_yx)
+                raw_data = img.data[0] if img.multiscale else img.data
+                # Slice Dask/lazy arrays BEFORE compute so untouched tiles are never read
+                cropped = slice_crop_lazy(raw_data, bounds_yx)
+                geom = cropped_layer_geometry(img, bounds_yx)
                 cname = channel_presentation(img)[0]
                 self._add_processed_child_layer(
                     img, cropped, f'{cname} - Cropped',
                     build_history_entry('transform', cname, {'mode': 'crop', 'crop_bounds': list(bounds_yx)}, 'px', 'stack'),
                     target_group=group,
+                    geometry=geom,
                 )
                 created += 1
         if created:
@@ -1018,10 +1166,11 @@ class NapariLutify(QWidget):
         if scene is None or not scene.images:
             return
         t_val, z_val = self._current_t_z()
+        dims = self.viewer.dims
         iy, ix = int(round(point_yx[0])), int(round(point_yx[1]))
         parts = [f'({ix}, {iy})']
         for img in scene.images:
-            plane = extract_2d_plane(img, t_index=t_val, z_index=z_val)
+            plane = extract_2d_plane(img, t_index=t_val, z_index=z_val, dims=dims)
             if img.rgb and plane.ndim == 3:
                 plane = plane[..., :3].mean(axis=-1)
             h, w = plane.shape[:2]
@@ -1035,11 +1184,28 @@ class NapariLutify(QWidget):
         msg = '  |  '.join(parts)
         self.viewer.status = msg
         if self._magnifier is not None and self._magnifier.isVisible():
-            self._magnifier.update_from_layers(point_yx[0], point_yx[1], scene.images, t_index=t_val, z_index=z_val, force=True)
+            self._magnifier.update_from_layers(point_yx[0], point_yx[1], scene.images, t_index=t_val, z_index=z_val, force=True, dims=dims)
 
     # -----------------------------------------------------------------------
     # Time Series Analysis & Kymograph (Section IV)
     # -----------------------------------------------------------------------
+
+    def _invalidate_trace_worker(self):
+        """Increment generation and cancel any in-flight trace extraction so stale results are discarded."""
+        self._trace_generation += 1
+        worker = self._trace_worker
+        if worker is not None:
+            try:
+                worker.quit()
+            except Exception:
+                pass
+            self._trace_worker = None
+        if hasattr(self, 'time_trace_panel'):
+            self.time_trace_panel.set_loading(False, '')
+
+    def _cancel_trace_extraction(self):
+        self._invalidate_trace_worker()
+        self.time_trace_panel.set_loading(False, 'Trace extraction cancelled.')
 
     def _toggle_time_trace_panel(self):
         if self.time_trace_panel.isVisible():
@@ -1051,7 +1217,7 @@ class NapariLutify(QWidget):
             else:
                 self.time_trace_panel.show()
 
-    def _plot_roi_time_traces(self, ids: list[str]):
+    def _plot_roi_time_traces(self, ids: list[str], *, synchronous: bool = False):
         scene = self._scene
         if scene is None or not scene.images:
             return
@@ -1059,13 +1225,52 @@ class NapariLutify(QWidget):
         if not rois:
             QMessageBox.information(self, 'Time Trace', 'Add or select at least one ROI in ROI Manager first.')
             return
+        self._invalidate_trace_worker()
+        gen = self._trace_generation
         _, z_val = self._current_t_z()
-        data = extract_multi_roi_traces(scene.images, rois, z_index=z_val)
+        plan = build_trace_extraction_plan(scene.images, rois, z_index=z_val, dims=self.viewer.dims)
+        if synchronous or len(plan['frames']) <= 2:
+            data = extract_multi_roi_traces(scene.images, rois, z_index=z_val, dims=self.viewer.dims)
+            self._apply_trace_result(gen, data)
+            return
+
+        worker = create_worker(iter_multi_roi_traces_from_plan, plan, _start_thread=False, _ignore_errors=True)
+        self._trace_worker = worker
+        worker.yielded.connect(lambda prog, g=gen: self._on_trace_progress(g, prog))
+        worker.returned.connect(lambda data, g=gen: self._apply_trace_result(g, data))
+        worker.errored.connect(lambda err, g=gen: self._on_trace_error(g, err))
+        worker.aborted.connect(lambda g=gen: self._on_trace_aborted(g))
+        worker.finished.connect(lambda w=worker: self._on_trace_finished(w))
+        self.time_trace_panel.set_loading(True, f'Extracting traces: 0/{len(plan["frames"])} frames…')
+        self.time_trace_panel.show()
+        worker.start()
+
+    def _on_trace_progress(self, gen: int, prog):
+        if self._running and gen == self._trace_generation:
+            done, total = prog
+            self.time_trace_panel.set_loading(True, f'Extracting traces: {done}/{total} frames…')
+
+    def _apply_trace_result(self, gen: int, data: dict):
+        if not self._running or gen != self._trace_generation:
+            return
+        self.time_trace_panel.set_loading(False, '')
         self.time_trace_panel.load_traces(data)
         t_val, _ = self._current_t_z()
         if t_val is not None:
             self.time_trace_panel.set_current_frame(t_val)
         self.time_trace_panel.show()
+
+    def _on_trace_error(self, gen: int, error):
+        if self._running and gen == self._trace_generation:
+            self.time_trace_panel.set_loading(False, f'Trace extraction failed: {error}')
+
+    def _on_trace_aborted(self, gen: int):
+        if self._running and gen == self._trace_generation:
+            self.time_trace_panel.set_loading(False, 'Trace extraction cancelled.')
+
+    def _on_trace_finished(self, worker):
+        if self._trace_worker is worker:
+            self._trace_worker = None
 
     def _jump_to_time_frame(self, frame: int):
         scene = self._scene
@@ -1119,16 +1324,20 @@ class NapariLutify(QWidget):
     # -----------------------------------------------------------------------
 
     def _add_processed_child_layer(self, source_layer: Image, data: np.ndarray, name: str,
-                                   history_entry: dict, *, target_group=None):
+                                   history_entry: dict, *, target_group=None,
+                                   geometry: dict | None = None,
+                                   source_frame_indices: dict | None = None):
         group = target_group or self._groups.get(self._current)
         if group is None or group.scene is None:
             return None
         prior_hist = list(lutify_metadata(source_layer.metadata, 'processing_history') or [])
         prior_hist.append(history_entry)
-        ndim_diff = source_layer.ndim - data.ndim
-        scale = source_layer.scale[ndim_diff:] if ndim_diff >= 0 else source_layer.scale
-        units = source_layer.units[ndim_diff:] if ndim_diff >= 0 else source_layer.units
-        axes = source_layer.axis_labels[ndim_diff:] if ndim_diff >= 0 else source_layer.axis_labels
+        geom = geometry or derived_layer_geometry(source_layer, data.ndim)
+        scale = geom.get('scale', source_layer.scale[-data.ndim:])
+        units = geom.get('units', source_layer.units[-data.ndim:])
+        axes = geom.get('axis_labels', source_layer.axis_labels[-data.ndim:])
+        translate = geom.get('translate')
+        affine = geom.get('affine')
         meta = {
             'napari_lutify_child_image': True,
             'napari_lutify_document_path': group.path,
@@ -1136,21 +1345,43 @@ class NapariLutify(QWidget):
             'napari_lutify_processing_history': prior_hist,
             'napari_lutify_source_layer_name': source_layer.name,
         }
+        if source_frame_indices:
+            meta['napari_lutify_source_frame_indices'] = dict(source_frame_indices)
+        kwargs = {
+            'name': name,
+            'colormap': source_layer.colormap,
+            'scale': scale,
+            'units': units,
+            'axis_labels': axes,
+            'metadata': meta,
+        }
+        if translate is not None and len(translate) == data.ndim:
+            kwargs['translate'] = translate
+        if affine is not None and getattr(affine, 'shape', None) == (data.ndim + 1, data.ndim + 1):
+            kwargs['affine'] = affine
         if group is self._groups.get(self._current):
-            layer = self.viewer.add_image(
-                data, name=name, colormap=source_layer.colormap, scale=scale,
-                units=units, axis_labels=axes, metadata=meta,
-            )
+            layer = self.viewer.add_image(data, **kwargs)
             group.expanded = True
             self._mark_dirty()
             return layer
-        layer = Layer.create(data, {
-            'name': name, 'colormap': source_layer.colormap, 'scale': scale,
-            'units': units, 'axis_labels': axes, 'metadata': meta,
-        }, 'image')
+        layer = Layer.create(data, kwargs, 'image')
         self._register(layer)
         self._mark_dirty()
         return layer
+
+    def _current_non_spatial_indices(self, layer) -> dict[str, int]:
+        """Snapshot exact T/Z/P indices of the currently displayed slice for single-frame provenance."""
+        dims = self.viewer.dims
+        offset = dims.ndim - layer.ndim
+        n_non_spatial = max(0, layer.ndim - (3 if getattr(layer, 'rgb', False) else 2))
+        out = {}
+        labels = tuple(getattr(layer, 'axis_labels', ()))
+        for ax in range(n_non_spatial):
+            lbl = str(labels[ax]) if ax < len(labels) else f'axis_{ax}'
+            d_ax = ax + offset
+            step = int(dims.current_step[d_ax]) if 0 <= d_ax < len(dims.current_step) else 0
+            out[lbl] = step
+        return out
 
     def _open_process_dialog(self, op_key: str, *, initial_params: dict | None = None):
         scene = self._scene
@@ -1174,14 +1405,21 @@ class NapariLutify(QWidget):
             return
         try:
             py_um, _ = _layer_pixel_size_um(src)
+            src_raw = src.data[0] if src.multiscale else src.data
+            src_shape = tuple(int(s) for s in src_raw.shape)
+            source_frame_indices = None
             if cfg['scope'] == 'frame':
-                arr_in = extract_2d_plane(src, t_index=t_val, z_index=z_val)
-                sec_in = extract_2d_plane(sec, t_index=t_val, z_index=z_val) if sec is not None else None
+                source_frame_indices = self._current_non_spatial_indices(src)
+                arr_in = extract_2d_plane(src, t_index=t_val, z_index=z_val, dims=self.viewer.dims)
+                sec_in = extract_2d_plane(sec, t_index=t_val, z_index=z_val, dims=self.viewer.dims) if sec is not None else None
             else:
-                arr_in = np.asarray(src.data[0] if src.multiscale else src.data)
+                arr_in = np.asarray(src_raw)
                 sec_in = np.asarray(sec.data[0] if sec.multiscale else sec.data) if sec is not None else None
+            exec_params = dict(cfg['params'])
+            if cfg.get('axis') is not None:
+                exec_params['axis'] = int(cfg['axis'])
             res, extra = execute_process_operation(
-                op_key, arr_in, cfg['params'],
+                op_key, arr_in, exec_params,
                 units=cfg['units'], pixel_size_um=py_um,
                 secondary_data=sec_in, roi_mask=roi_mask,
             )
@@ -1195,14 +1433,32 @@ class NapariLutify(QWidget):
             return
 
         ch_name = channel_presentation(src)[0]
-        hist = build_history_entry(op_key, ch_name, cfg['params'], cfg['units'], cfg['scope'], extra)
-        if cfg['create_new']:
+        if source_frame_indices:
+            extra = dict(extra or {})
+            extra['source_frame_indices'] = source_frame_indices
+        hist = build_history_entry(op_key, ch_name, exec_params, cfg['units'], cfg['scope'], extra)
+
+        # Protect raw source channels AND forbid in-place overwrites whenever ndim or shape changes.
+        must_create_new = (
+            bool(cfg['create_new'])
+            or _is_image_channel(src)
+            or res.ndim != src.ndim
+            or tuple(int(s) for s in res.shape) != src_shape
+        )
+        if must_create_new:
             suffix = PROCESS_SPECS[op_key]['suffix']
-            self._add_processed_child_layer(src, res, f'{ch_name} - {suffix}', hist)
+            dropped_axis = int(cfg['axis']) if (op_key == 'projection' and cfg.get('axis') is not None) else None
+            geom = derived_layer_geometry(src, res.ndim, dropped_axis=dropped_axis)
+            self._add_processed_child_layer(
+                src, res, f'{ch_name} - {suffix}', hist,
+                geometry=geom,
+                source_frame_indices=source_frame_indices,
+            )
         else:
             src.data = res
+            invalidate_layer_planes(src)
             self._mark_dirty()
-        self.history_manager.record(op_key, PROCESS_SPECS[op_key]['title'], cfg['params'], channel=ch_name, units=cfg['units'])
+        self.history_manager.record(op_key, PROCESS_SPECS[op_key]['title'], exec_params, channel=ch_name, units=cfg['units'])
         self.history_panel.refresh()
 
     def _open_threshold_dialog(self):
@@ -1338,12 +1594,55 @@ class NapariLutify(QWidget):
     # -----------------------------------------------------------------------
 
     def _run_autosave(self):
-        if not self._running or not self._dirty or not any(g.path for g in self._groups.values()):
+        if (not self._running or not self._dirty
+                or not any(g.path for g in self._groups.values())
+                or self._autosave_worker is not None):
             return
         try:
-            save_project(self._session_autosave_path, self, notes=self._project_notes, create_version_snapshot=False)
-        except Exception:
-            pass
+            snap = snapshot_project_state(self, notes=self._project_notes)
+        except Exception as exc:
+            self._on_autosave_error(exc)
+            return
+        self._autosave_cancelled = False
+        target = self._session_autosave_path
+        worker = create_worker(
+            write_project_snapshot,
+            target,
+            snap,
+            create_version_snapshot=False,
+            cancel_check=lambda: self._autosave_cancelled,
+            _start_thread=False,
+            _ignore_errors=True,
+        )
+        self._autosave_worker = worker
+        worker.returned.connect(self._on_autosave_done)
+        worker.errored.connect(self._on_autosave_error)
+        worker.finished.connect(lambda w=worker: self._on_autosave_finished(w))
+        worker.start()
+
+    def _on_autosave_done(self, _path=None):
+        if not self._running or self._autosave_cancelled:
+            return
+        self._last_autosave_time = datetime.now().strftime('%H:%M:%S')
+        self._last_autosave_error = None
+        dock = self._dock()
+        if dock is not None:
+            dock.setToolTip(f'Last auto-saved at {self._last_autosave_time}')
+
+    def _on_autosave_error(self, exc):
+        if isinstance(exc, InterruptedError) or self._autosave_cancelled:
+            cleanup_temp_files(self._session_autosave_path.with_suffix('.lutify.assets'))
+            return
+        self._last_autosave_error = str(exc)
+        last = self._last_autosave_time or 'never'
+        show_warning(f'Auto-save failed ({exc}). Last successful auto-save: {last}')
+        dock = self._dock()
+        if dock is not None:
+            dock.setToolTip(f'Auto-save failed ({exc}); last saved: {last}')
+
+    def _on_autosave_finished(self, worker):
+        if self._autosave_worker is worker:
+            self._autosave_worker = None
 
     def save_project_quick(self):
         if self._project_path is None:
@@ -1376,26 +1675,30 @@ class NapariLutify(QWidget):
         if path:
             self.load_project(path)
 
-    def load_project(self, path: str | Path):
+    def load_project(self, path: str | Path, *, silent: bool = False):
         proj = Path(path)
         if not proj.is_file():
-            QMessageBox.warning(self, 'Open Project', f'Project file not found:\n{proj}')
-            return
+            if not silent:
+                QMessageBox.warning(self, 'Open Project', f'Project file not found:\n{proj}')
+            return False
         try:
             manifest = json.loads(proj.read_text(encoding='utf-8'))
         except Exception as exc:
-            QMessageBox.warning(self, 'Invalid Project File', str(exc))
-            return
+            if not silent:
+                QMessageBox.warning(self, 'Invalid Project File', str(exc))
+            return False
 
-        resolved = resolve_project_files(manifest, proj.parent, parent_widget=self)
-        assets_dir = proj.with_suffix('.lutify.assets')
+        resolved = resolve_project_files(manifest, proj.parent, parent_widget=None if silent else self)
+        assets_dir = resolve_assets_dir(manifest, proj)
+        missing_assets: list[str] = []
+
         if manifest.get('measurements_config'):
             self.roi_model.config = SetMeasurementsConfig.from_dict(manifest['measurements_config'])
         self._project_notes = str(manifest.get('notes', ''))
-        if manifest.get('experimental_events'):
-            self.time_trace_panel.set_events([ExperimentalEvent.from_dict(e) for e in manifest['experimental_events']])
-        if manifest.get('operation_history'):
-            self.history_manager.entries = list(manifest['operation_history'])
+        if manifest.get('experimental_events') is not None:
+            self.time_trace_panel.set_events([ExperimentalEvent.from_dict(e) for e in manifest.get('experimental_events', [])])
+        if manifest.get('operation_history') is not None:
+            self.history_manager.entries = list(manifest.get('operation_history', []))
             self.history_panel.refresh()
         self.pinned_insets = [
             PinnedInset(name=i['name'], center_yx=tuple(i['center_yx']), radius_px=int(i['radius_px']),
@@ -1405,8 +1708,10 @@ class NapariLutify(QWidget):
 
         active_target = None
         for fentry in manifest.get('files', []):
-            raw_path = resolved.get(fentry.get('path', ''))
+            orig_path = fentry.get('path', '')
+            raw_path = resolved.get(orig_path)
             if not raw_path or not Path(raw_path).is_file():
+                missing_assets.append(f'Source file missing: {orig_path}')
                 continue
             self.open_paths([raw_path])
             key = normcase(abspath(raw_path))
@@ -1421,6 +1726,16 @@ class NapariLutify(QWidget):
                 scene = group.scenes.get(s_key)
                 if scene is None:
                     continue
+                # Replace prior annotations & ROIs for this scene so repeated project loads never duplicate state
+                existing_anns = list(scene.annotations)
+                if existing_anns:
+                    with self._internal_change():
+                        for old_ann in existing_anns:
+                            if old_ann in self.viewer.layers:
+                                self.viewer.layers.remove(old_ann)
+                            self._unregister(old_ann)
+                self.roi_model.rois = [r for r in self.roi_model.rois if r.scene_key != (key, s_key)]
+
                 for img, ch_cfg in zip(scene.images, sc_data.get('channels', [])):
                     apply_channel_override(img, name=ch_cfg.get('name'), wavelength=ch_cfg.get('wavelength'),
                                            colormap=ch_cfg.get('colormap'))
@@ -1452,6 +1767,12 @@ class NapariLutify(QWidget):
                         opts['scale'] = tuple(ann['scale'])
                     if ann.get('units'):
                         opts['units'] = tuple(ann['units'])
+                    if ann.get('translate'):
+                        opts['translate'] = tuple(ann['translate'])
+                    if ann.get('axis_labels'):
+                        opts['axis_labels'] = tuple(ann['axis_labels'])
+                    if ann.get('affine'):
+                        opts['affine'] = np.asarray(ann['affine'], dtype=float)
                     if atype == 'shapes':
                         data = [np.asarray(d, dtype=float) for d in ann.get('data', [])]
                         opts['shape_type'] = ann.get('shape_type', 'polygon')
@@ -1462,18 +1783,27 @@ class NapariLutify(QWidget):
                         layer = Layer.create(data, opts, 'points')
                         self._register(layer)
                     elif atype in ('labels', 'child_image') and ann.get('asset'):
-                        ap = assets_dir / ann['asset']
-                        if ap.is_file():
+                        asset_name = str(ann['asset'])
+                        ap = assets_dir / asset_name
+                        if not ap.is_file():
+                            missing_assets.append(f'{ann.get("name", atype)}: {asset_name}')
+                            continue
+                        try:
                             with np.load(ap) as npz:
-                                arr = npz['data']
-                            if atype == 'labels':
-                                layer = Layer.create(arr, opts, 'labels')
-                            else:
-                                meta['napari_lutify_child_image'] = True
-                                meta['napari_lutify_processing_history'] = ann.get('processing_history', [])
-                                opts['colormap'] = ann.get('colormap', 'gray')
-                                layer = Layer.create(arr, opts, 'image')
-                            self._register(layer)
+                                arr = np.array(npz['data'], copy=True)
+                        except Exception as exc:
+                            missing_assets.append(f'{ann.get("name", atype)}: {asset_name} ({exc})')
+                            continue
+                        if atype == 'labels':
+                            layer = Layer.create(arr, opts, 'labels')
+                        else:
+                            meta['napari_lutify_child_image'] = True
+                            meta['napari_lutify_processing_history'] = ann.get('processing_history', [])
+                            if ann.get('source_frame_indices'):
+                                meta['napari_lutify_source_frame_indices'] = dict(ann['source_frame_indices'])
+                            opts['colormap'] = ann.get('colormap', 'gray')
+                            layer = Layer.create(arr, opts, 'image')
+                        self._register(layer)
                 for rdata in sc_data.get('rois', []):
                     rec = ROIRecord.from_dict(rdata, scene_key=(key, s_key))
                     self.roi_model.rois.append(rec)
@@ -1502,9 +1832,21 @@ class NapariLutify(QWidget):
         self._project_path = proj
         record_recent_project(proj)
         self._dirty = False
+        self._last_load_missing_assets = list(missing_assets)
+        self._partial_recovery = bool(missing_assets)
         self._update_dock_title()
         self.roi_manager.refresh()
         self._sync_roi_overlays()
+        if missing_assets and not silent:
+            listing = '\n'.join(f'• {item}' for item in missing_assets[:12])
+            extra_msg = f'\n… and {len(missing_assets) - 12} more.' if len(missing_assets) > 12 else ''
+            QMessageBox.warning(
+                self,
+                'Partial Project Recovery',
+                f'Project loaded with partial recovery ({len(missing_assets)} missing/unreadable asset(s)):\n\n'
+                f'{listing}{extra_msg}',
+            )
+        return True
 
     def _populate_recent_menu(self):
         self._recent_menu.clear()
@@ -1846,6 +2188,8 @@ class NapariLutify(QWidget):
         group = self._groups.get(key)
         scene = group.scenes.get(series) if group else None
         changed = previous is not scene
+        if changed:
+            self._invalidate_trace_worker()
         desired = scene.layers if scene is not None else []
         membership_changed = tuple(self.viewer.layers) != tuple(desired)
         if changed or membership_changed:
@@ -2050,6 +2394,8 @@ class NapariLutify(QWidget):
     def _apply_appearance(self, event=None):
         mode = self._appearance_settings.mode
         self.appearance.setCurrentText(mode)
+        for label, act in self._appearance_actions.items():
+            act.setChecked(label == mode)
         if mode == 'Follow System':
             if not self._appearance_timer.isActive():
                 self._appearance_timer.start()
@@ -2062,6 +2408,66 @@ class NapariLutify(QWidget):
             self.viewer.theme = theme
 
     def _sync_appearance(self, event=None):
+        theme = get_theme(self.viewer.theme)
+        is_dark = QColor(theme.background.as_hex()).lightness() < 128
+        if is_dark:
+            panel_bg = '#202124'
+            btn_bg = '#2C2F35'
+            btn_hover = '#393D44'
+            btn_border = '#3C4048'
+            text_hex = '#E8EAED'
+            icon_hex = '#D8DCE2'
+            sep_hex = '#33363C'
+            focus_hex = '#93D4FF'
+        else:
+            panel_bg = '#FBFBFC'
+            btn_bg = '#FFFFFF'
+            btn_hover = '#E8EBEF'
+            btn_border = '#D6DAE0'
+            text_hex = '#202226'
+            icon_hex = '#24272D'
+            sep_hex = '#E1E4E8'
+            focus_hex = '#005C9F'
+
+        self.open_button.setIcon(tool_icon('folder_open', icon_hex, 16))
+        self.appearance_icon_button.setIcon(tool_icon('theme_auto', icon_hex, 18))
+        self.setStyleSheet(f'''
+            QWidget#napariLutifyPanel {{ background: {panel_bg}; }}
+            QPushButton#lutifyOpenImages {{
+                background: {btn_bg};
+                color: {text_hex};
+                border: 1px solid {btn_border};
+                border-radius: 5px;
+                padding: 0 10px;
+                font-weight: 500;
+            }}
+            QPushButton#lutifyOpenImages:hover {{ background: {btn_hover}; }}
+            QPushButton#lutifyOpenImages:focus {{ border: 1px solid {focus_hex}; }}
+            QComboBox#lutifyAppearanceCombo {{
+                background: {btn_bg};
+                color: {text_hex};
+                border: 1px solid {btn_border};
+                border-radius: 5px;
+                padding: 0 8px;
+            }}
+            QComboBox#lutifyAppearanceCombo:hover {{ background: {btn_hover}; }}
+            QComboBox#lutifyAppearanceCombo:focus {{ border: 1px solid {focus_hex}; }}
+            QToolButton#lutifyAppearanceIcon {{
+                background: {btn_bg};
+                border: 1px solid {btn_border};
+                border-radius: 5px;
+                padding: 0px;
+            }}
+            QToolButton#lutifyAppearanceIcon:hover {{ background: {btn_hover}; }}
+            QToolButton#lutifyAppearanceIcon:focus {{ border: 1px solid {focus_hex}; }}
+            QToolButton#lutifyAppearanceIcon::menu-indicator {{ image: none; width: 0px; height: 0px; }}
+            QFrame#lutifyToolbarSeparator {{
+                background: {sep_hex};
+                border: none;
+                max-height: 1px;
+                min-height: 1px;
+            }}
+        ''')
         self._refresh_file_tree()
         if self._scene is not None:
             self._build_channel_bar(self._scene.images)
@@ -2527,9 +2933,10 @@ class NapariLutify(QWidget):
             return
         if event is not None and isinstance(event.source, Layer):
             if event.type == 'data' and _is_image_channel(event.source):
+                invalidate_layer_planes(event.source)
+                self._invalidate_trace_worker()
                 self._measurements.source_changed()
                 self._refresh_results()
-                self._hist_timer.start(40)
                 if self._result_request is not None and self._result_request[0].trace.stale:
                     self._cancel_t_range()
             if self._scene is None or event.source not in self._scene.layers:
@@ -2692,6 +3099,7 @@ class NapariLutify(QWidget):
             self._cancel_t_range()
         active = key == self._current
         if active:
+            self._invalidate_trace_worker()
             self._montage.clear()
         with self._internal_change(), (self.viewer.layers.batched_update() if active else nullcontext()):
             if active:
@@ -2722,6 +3130,14 @@ class NapariLutify(QWidget):
             return
         self._running = False
         self._autosave_timer.stop()
+        self._autosave_cancelled = True
+        if self._autosave_worker is not None:
+            try:
+                self._autosave_worker.quit()
+            except Exception:
+                pass
+            self._autosave_worker = None
+        cleanup_temp_files(self._session_autosave_path.with_suffix('.lutify.assets'))
         if self._session_autosave_path.exists():
             try:
                 self._session_autosave_path.unlink()
@@ -2734,6 +3150,7 @@ class NapariLutify(QWidget):
         self._remove_menus()
         self._remove_status_bar()
         self._cancel_t_range()
+        self._invalidate_trace_worker()
         self._result_request = None
         self.results.set_records([])
         self.results.set_busy(False)
@@ -2741,6 +3158,7 @@ class NapariLutify(QWidget):
         self._refresh_timer.stop()
         self._view_timer.stop()
         self._hist_timer.stop()
+        self._playback_settle_timer.stop()
         self._appearance_timer.stop()
         for emitter, callback in self._subscriptions():
             emitter.disconnect(callback)

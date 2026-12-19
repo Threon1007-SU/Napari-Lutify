@@ -1,30 +1,33 @@
-"""Operation history, reusable workflow builder, and resumable batch processing (Section X)."""
+"""Operation history, strict reproducible workflows, and transactional SQLite batch runner (Section X)."""
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime
+import hashlib
 import json
 from pathlib import Path
+import sqlite3
 import threading
 
 import numpy as np
 from qtpy.QtCore import QSignalBlocker, QThread, Qt, Signal
 from qtpy.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog,
-    QFormLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
-    QListWidget, QListWidgetItem, QMessageBox, QProgressBar, QPushButton,
-    QSpinBox, QTableWidget, QTableWidgetItem, QToolButton, QTreeWidget,
-    QTreeWidgetItem, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
+    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QMessageBox,
+    QProgressBar, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem,
+    QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
-from ._display_tools import _layer_pixel_size_um, extract_2d_plane
-from ._lut_controls import channel_presentation
-from ._processing import PROCESS_SPECS, execute_process_operation
-from ._reader import read_microscopy
+from ._processing import PROCESS_SPECS, execute_process_operation, intensity_projection_op
+from ._project import file_fingerprint
+from ._reader import lutify_metadata, read_microscopy
 from ._roi_manager import export_measurement_rows
-from ._segmentation import THRESHOLD_METHODS, analyze_particles, segment_plane_threshold
+from ._segmentation import analyze_particles, segment_plane_threshold
 
+
+WORKFLOW_ALGO_VERSION = '0.3.1'
 
 WORKFLOW_STEP_TYPES = {
     'select_channel': 'Select Channel',
@@ -44,6 +47,25 @@ WORKFLOW_STEP_TYPES = {
 }
 
 
+class ChannelSelectionError(ValueError):
+    """Raised when a workflow's requested channel is missing or ambiguous."""
+
+
+@dataclass
+class ChannelSpec:
+    channel_id: str
+    name: str
+    index: int
+    data: object
+    axis_labels: tuple[str, ...]
+    pixel_size_um: tuple[float | None, float | None]
+    scene_index: int = 0
+    scene_name: str = 'Series 1'
+    original_name: str | None = None
+    wavelength: str | None = None
+    duplicate: bool = False
+
+
 @dataclass
 class WorkflowStep:
     step_type: str
@@ -53,7 +75,12 @@ class WorkflowStep:
 
     def summary(self) -> str:
         if self.step_type == 'select_channel':
-            return str(self.params.get('channel', '488'))
+            mode = self.params.get('selector_mode', 'name')
+            if mode == 'index':
+                return f"Index #{self.params.get('channel_index', 0)}"
+            if mode == 'first':
+                return 'First Channel (explicit)'
+            return f"Name: {self.params.get('channel', '488')}"
         if self.step_type == 'threshold':
             return str(self.params.get('method', 'Otsu'))
         if self.step_type == 'filter_objects':
@@ -95,15 +122,40 @@ class WorkflowStep:
 class WorkflowDefinition:
     name: str = 'Untitled Workflow'
     steps: list[WorkflowStep] = field(default_factory=list)
+    frame_mode: str = 'all'              # 'first' | 'range' | 'all' | 'projection'
+    t_range: tuple[int, int] | None = None
+    z_range: tuple[int, int] | None = None
+    projection_axis: str = 'Z'           # 'Z' | 'T'
+    projection_mode: str = 'none'        # 'none' | 'max' | 'mean' | 'min' | 'median'
+    channel_map: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
-        return {'name': self.name, 'version': 1, 'steps': [s.to_dict() for s in self.steps]}
+        return {
+            'name': self.name,
+            'version': 2,
+            'algo_version': WORKFLOW_ALGO_VERSION,
+            'frame_mode': self.frame_mode,
+            't_range': list(self.t_range) if self.t_range is not None else None,
+            'z_range': list(self.z_range) if self.z_range is not None else None,
+            'projection_axis': self.projection_axis,
+            'projection_mode': self.projection_mode,
+            'channel_map': dict(self.channel_map),
+            'steps': [s.to_dict() for s in self.steps],
+        }
 
     @classmethod
     def from_dict(cls, data: dict) -> 'WorkflowDefinition':
+        tr = data.get('t_range')
+        zr = data.get('z_range')
         return cls(
             name=str(data.get('name', 'Workflow')),
             steps=[WorkflowStep.from_dict(s) for s in data.get('steps', [])],
+            frame_mode=str(data.get('frame_mode', 'all')),
+            t_range=(int(tr[0]), int(tr[1])) if tr and len(tr) == 2 else None,
+            z_range=(int(zr[0]), int(zr[1])) if zr and len(zr) == 2 else None,
+            projection_axis=str(data.get('projection_axis', 'Z')),
+            projection_mode=str(data.get('projection_mode', 'none')),
+            channel_map=dict(data.get('channel_map') or {}),
         )
 
     def save(self, path: str | Path):
@@ -115,33 +167,237 @@ class WorkflowDefinition:
 
 
 # ---------------------------------------------------------------------------
-# Pure Workflow Execution Engine (works both interactively and in batch mode)
+# Strict Channel Resolution & Multi-Series / Multi-Frame Workflow Execution
 # ---------------------------------------------------------------------------
 
+def resolve_channel_spec(
+    channels: list[ChannelSpec],
+    params: dict,
+    *,
+    channel_map: dict[str, str] | None = None,
+    context_label: str = '',
+) -> tuple[ChannelSpec, str]:
+    """Explicitly resolve a channel by name, index, or first-default — never silent fallback!"""
+    if not channels:
+        raise ChannelSelectionError(f'No image channels available in {context_label or "input"}.')
+
+    mode = str(params.get('selector_mode') or '').strip().lower()
+    if not mode:
+        if 'channel_index' in params and params.get('channel') is None:
+            mode = 'index'
+        else:
+            mode = 'name'
+
+    if mode == 'first':
+        return channels[0], 'explicit_first'
+
+    if mode == 'index':
+        raw_idx = params.get('channel_index', params.get('channel', 0))
+        try:
+            idx = int(raw_idx)
+        except (TypeError, ValueError) as exc:
+            raise ChannelSelectionError(f"Invalid channel index '{raw_idx}' in {context_label}.") from exc
+        if not 0 <= idx < len(channels):
+            raise ChannelSelectionError(
+                f"Channel index {idx} out of range (0..{len(channels) - 1}) in {context_label}."
+            )
+        return channels[idx], f'index:{idx}'
+
+    # Name-based resolution (checks manual channel_map first)
+    wanted = str(params.get('channel', '')).strip()
+    if not wanted:
+        raise ChannelSelectionError(f'Empty channel name specified for {context_label}.')
+    if channel_map:
+        mapped = channel_map.get(wanted) or channel_map.get(f'{context_label}:{wanted}')
+        if mapped:
+            wanted = str(mapped).strip()
+
+    wanted_cf = wanted.casefold()
+    # 1. Exact channel_id match (unambiguous manual mapping)
+    id_matches = [c for c in channels if c.channel_id.casefold() == wanted_cf]
+    if len(id_matches) == 1:
+        return id_matches[0], f'id:{id_matches[0].channel_id}'
+
+    # 2. Exact display name match
+    exact = [c for c in channels if c.name.strip().casefold() == wanted_cf]
+    if len(exact) == 1:
+        return exact[0], f'name:{wanted}'
+    if len(exact) > 1:
+        raise ChannelSelectionError(
+            f"Ambiguous channel '{wanted}' ({len(exact)} matches: {[c.name for c in exact]}) in {context_label}. "
+            'Use selector_mode="index" or channel_map to disambiguate.'
+        )
+
+    # 3. Match by wavelength or original name (catches duplicate 488 -> '488 · C1', '488 · C2' as ambiguous!)
+    wl_or_orig = [
+        c for c in channels
+        if (c.wavelength and c.wavelength.strip().casefold() == wanted_cf)
+        or (c.original_name and c.original_name.strip().casefold() == wanted_cf)
+        or c.name.split('·')[0].strip().casefold() == wanted_cf
+    ]
+    if len(wl_or_orig) == 1:
+        return wl_or_orig[0], f'name:{wanted}'
+    if len(wl_or_orig) > 1:
+        raise ChannelSelectionError(
+            f"Ambiguous channel '{wanted}' ({len(wl_or_orig)} duplicate channels: {[c.name for c in wl_or_orig]}) "
+            f'in {context_label}. Specify channel_id or selector_mode="index".'
+        )
+
+    available = ', '.join(f'{c.name} (idx={c.index})' for c in channels)
+    raise ChannelSelectionError(
+        f"Requested channel '{wanted}' not found in {context_label}. Available channels: [{available}]."
+    )
+
+
+def _find_axis(axis_labels: tuple[str, ...], names: tuple[str, ...]) -> int | None:
+    for i, a in enumerate(axis_labels):
+        if str(a).strip().casefold() in names:
+            return i
+    return None
+
+
+def _extract_series_slices(
+    channels: list[ChannelSpec],
+    workflow: WorkflowDefinition,
+) -> list[tuple[dict[str, int | str], str, list[tuple[ChannelSpec, np.ndarray]]]]:
+    """Yield (slice_info, projection_desc, [(ChannelSpec, 2D_array), ...]) honoring frame_mode & axis order."""
+    ref = channels[0]
+    axes = tuple(str(a).strip().upper() for a in ref.axis_labels)
+    ndim = ref.data.ndim
+    spatial = 2
+    lead_n = max(0, ndim - spatial)
+    lead_axes = axes[:lead_n]
+    lead_shape = ref.data.shape[:lead_n]
+
+    t_ax = _find_axis(lead_axes, ('t', 'time'))
+    z_ax = _find_axis(lead_axes, ('z', 'depth'))
+
+    # Optional projection before slicing remaining axes
+    proj_axis_idx = None
+    proj_desc = 'none'
+    if workflow.frame_mode == 'projection' and workflow.projection_mode != 'none':
+        target_names = ('t', 'time') if workflow.projection_axis.upper() == 'T' else ('z', 'depth')
+        proj_axis_idx = _find_axis(lead_axes, target_names)
+        if proj_axis_idx is not None:
+            proj_desc = f'{workflow.projection_axis.upper()}:{workflow.projection_mode}'
+
+    axis_ranges: list[list[int] | None] = []
+    for ax in range(lead_n):
+        size = int(lead_shape[ax])
+        if ax == proj_axis_idx:
+            axis_ranges.append(None)  # collapsed by projection
+            continue
+        if workflow.frame_mode == 'first':
+            axis_ranges.append([0])
+        elif workflow.frame_mode == 'range':
+            if ax == t_ax and workflow.t_range is not None:
+                a = max(0, min(int(workflow.t_range[0]), size - 1))
+                b = max(a, min(int(workflow.t_range[1]), size - 1))
+                axis_ranges.append(list(range(a, b + 1)))
+            elif ax == z_ax and workflow.z_range is not None:
+                a = max(0, min(int(workflow.z_range[0]), size - 1))
+                b = max(a, min(int(workflow.z_range[1]), size - 1))
+                axis_ranges.append(list(range(a, b + 1)))
+            else:
+                axis_ranges.append([0])
+        else:  # 'all' or 'projection' (iterate non-projected leading axes)
+            axis_ranges.append(list(range(size)))
+
+    iter_axes = [ax for ax, vals in enumerate(axis_ranges) if vals is not None]
+    iter_shapes = [len(axis_ranges[ax]) for ax in iter_axes]
+
+    results = []
+    combos = list(np.ndindex(*iter_shapes)) if iter_shapes else [()]
+    for combo in combos:
+        sel = [slice(None)] * ndim
+        slice_info: dict[str, int | str] = {'T': '', 'Z': ''}
+        for ax_pos, idx_pos in zip(iter_axes, combo):
+            val = axis_ranges[ax_pos][idx_pos]
+            sel[ax_pos] = val
+            lbl = lead_axes[ax_pos]
+            if lbl in ('T', 'TIME'):
+                slice_info['T'] = int(val)
+            elif lbl in ('Z', 'DEPTH'):
+                slice_info['Z'] = int(val)
+            else:
+                slice_info[lbl] = int(val)
+        if proj_axis_idx is not None:
+            p_lbl = lead_axes[proj_axis_idx]
+            slice_info['T' if p_lbl in ('T', 'TIME') else ('Z' if p_lbl in ('Z', 'DEPTH') else p_lbl)] = f'proj({workflow.projection_mode})'
+
+        planes = []
+        for ch in channels:
+            sub = np.asarray(ch.data[tuple(sel)])
+            if proj_axis_idx is not None and sub.ndim > 2:
+                # Project along remaining leading axis (axis 0 since all other leading axes were indexed out)
+                sub = intensity_projection_op(sub, axis=0, mode=workflow.projection_mode)
+            while sub.ndim > 2:
+                sub = sub[0]
+            planes.append((ch, sub))
+        results.append((slice_info, proj_desc, planes))
+    return results
+
+
 def run_workflow_on_planes(
-    channel_planes: list[tuple[str, np.ndarray]],
+    channel_planes: list[tuple[str, np.ndarray]] | list[tuple[ChannelSpec, np.ndarray]],
     workflow: WorkflowDefinition,
     *,
     pixel_size_um: tuple[float | None, float | None] = (None, None),
     file_label: str = '',
+    source_id: str = '',
+    series_name: str = 'Series 1',
+    series_index: int = 0,
+    slice_info: dict | None = None,
+    projection: str = 'none',
 ) -> dict:
-    """Execute an ordered workflow on a set of named 2D channel planes.
-
-    Returns dict with:
-      'processed_image': np.ndarray
-      'labels': np.ndarray | None
-      'measurements': list[dict]
-      'effective_params': list[dict]
-      'selected_channel': str
-    """
+    """Execute an ordered workflow on a set of named 2D channel planes with strict channel rules."""
     if not channel_planes:
         raise ValueError('No channels available to process.')
-    selected_name, current = channel_planes[0][0], np.asarray(channel_planes[0][1]).copy()
+
+    # Normalize input into ChannelSpec + plane pairs
+    specs: list[ChannelSpec] = []
+    planes_by_id: dict[str, np.ndarray] = {}
+    name_planes: list[tuple[str, np.ndarray]] = []
+    for idx, item in enumerate(channel_planes):
+        first, arr = item
+        if isinstance(first, ChannelSpec):
+            spec = first
+        else:
+            spec = ChannelSpec(
+                channel_id=f'S{series_index}:C{idx}:{first}',
+                name=str(first),
+                index=idx,
+                data=arr,
+                axis_labels=('Y', 'X'),
+                pixel_size_um=pixel_size_um,
+                scene_index=series_index,
+                scene_name=series_name,
+            )
+        specs.append(spec)
+        planes_by_id[spec.channel_id] = np.asarray(arr)
+        name_planes.append((spec.name, np.asarray(arr)))
+
+    has_explicit_select = any(s.enabled and s.step_type == 'select_channel' for s in workflow.steps)
+    selected_spec = specs[0]
+    channel_source = 'default_first' if not has_explicit_select else 'pending'
+    current = planes_by_id[selected_spec.channel_id].copy()
     labels: np.ndarray | None = None
     measurements: list[dict] = []
     effective_params: list[dict] = []
-    filter_opts = {'min_area': 0.0, 'max_area': 0.0, 'min_circularity': 0.0, 'max_aspect_ratio': 0.0}
     py_um, px_um = pixel_size_um
+    calibrated = bool(py_um and px_um and py_um > 0 and px_um > 0)
+    unit_area = 'µm²' if calibrated else 'px²'
+    unit_len = 'µm' if calibrated else 'px'
+    sinfo = slice_info or {'T': '', 'Z': ''}
+    ctx_label = f'{file_label} [{series_name}]' if file_label else series_name
+
+    if not has_explicit_select:
+        effective_params.append({
+            'step': 'implicit_channel',
+            'channel': selected_spec.name,
+            'channel_id': selected_spec.channel_id,
+            'channel_source': 'default_first',
+        })
 
     for step in workflow.steps:
         if not step.enabled:
@@ -149,15 +405,16 @@ def run_workflow_on_planes(
         stype = step.step_type
         params = dict(step.params)
         if stype == 'select_channel':
-            wanted = str(params.get('channel', '')).strip().casefold()
-            match = next(((n, p) for n, p in channel_planes if n.strip().casefold() == wanted), None)
-            if match is None and wanted.isdigit():
-                idx = int(wanted)
-                if 0 <= idx < len(channel_planes):
-                    match = channel_planes[idx]
-            if match is not None:
-                selected_name, current = match[0], np.asarray(match[1]).copy()
-            effective_params.append({'step': stype, 'resolved_channel': selected_name})
+            selected_spec, channel_source = resolve_channel_spec(
+                specs, params, channel_map=workflow.channel_map, context_label=ctx_label,
+            )
+            current = planes_by_id[selected_spec.channel_id].copy()
+            effective_params.append({
+                'step': stype,
+                'resolved_channel': selected_spec.name,
+                'channel_id': selected_spec.channel_id,
+                'channel_source': channel_source,
+            })
         elif stype in PROCESS_SPECS:
             current, extra = execute_process_operation(
                 stype, current, params, units=step.units, pixel_size_um=py_um,
@@ -186,7 +443,7 @@ def run_workflow_on_planes(
                 'max_aspect_ratio': float(params.get('max_aspect_ratio', 0.0)),
             }
             if labels is not None:
-                kept = analyze_particles(labels, channel_planes, pixel_size_um=pixel_size_um, **filter_opts)
+                kept = analyze_particles(labels, name_planes, pixel_size_um=pixel_size_um, **filter_opts)
                 keep_ids = {r['ID'] for r in kept}
                 filtered = np.zeros_like(labels)
                 for new_id, old_id in enumerate(sorted(keep_ids), start=1):
@@ -195,48 +452,406 @@ def run_workflow_on_planes(
             effective_params.append({'step': stype, 'params': filter_opts,
                                      'objects_kept': int(labels.max()) if labels is not None else 0})
         elif stype == 'measure':
-            if labels is not None and labels.max() > 0:
-                rows = analyze_particles(labels, channel_planes, pixel_size_um=pixel_size_um)
+            if labels is not None:
+                rows = analyze_particles(labels, name_planes, pixel_size_um=pixel_size_um) if labels.max() > 0 else []
             else:
-                # Whole-frame summary per channel
                 rows = [{
                     'ID': 0,
-                    **{f'{cname} Mean': float(np.nanmean(plane.astype(np.float64))) for cname, plane in channel_planes},
-                    **{f'{cname} Max': float(np.nanmax(plane.astype(np.float64))) for cname, plane in channel_planes},
+                    f'{selected_spec.name} Mean': float(np.nanmean(current.astype(np.float64))),
+                    f'{selected_spec.name} Max': float(np.nanmax(current.astype(np.float64))),
+                    **{f'{cname} Mean': float(np.nanmean(plane.astype(np.float64))) for cname, plane in name_planes},
+                    **{f'{cname} Max': float(np.nanmax(plane.astype(np.float64))) for cname, plane in name_planes},
                 }]
             for r in rows:
-                if file_label:
-                    r['File'] = file_label
-            measurements.extend(rows)
-            effective_params.append({'step': stype, 'rows_measured': len(rows)})
+                provenance = {
+                    'source_id': source_id or file_label,
+                    'File': file_label,
+                    'series': series_name,
+                    'series_index': series_index,
+                    'channel': selected_spec.name,
+                    'channel_id': selected_spec.channel_id,
+                    'channel_source': channel_source,
+                    'T': sinfo.get('T', ''),
+                    'Z': sinfo.get('Z', ''),
+                    'projection': projection,
+                    'unit_area': unit_area,
+                    'unit_length': unit_len,
+                }
+                measurements.append({**provenance, **r})
+            effective_params.append({
+                'step': stype,
+                'rows_measured': len(rows),
+                'unit_area': unit_area,
+                'unit_length': unit_len,
+            })
 
     return {
         'processed_image': current,
         'labels': labels,
         'measurements': measurements,
         'effective_params': effective_params,
-        'selected_channel': selected_name,
+        'selected_channel': selected_spec.name,
+        'selected_channel_id': selected_spec.channel_id,
+        'channel_source': channel_source,
+    }
+
+
+def load_file_series(path: Path) -> list[tuple[int, str, list[ChannelSpec]]]:
+    """Read a microscopy file and group its channels strictly per series/FOV."""
+    layer_tuples = read_microscopy(str(path))
+    if not layer_tuples:
+        raise ValueError(f'No readable image data in {path.name}')
+    grouped: OrderedDict[int, tuple[str, list[ChannelSpec]]] = OrderedDict()
+    for data, opts, kind in layer_tuples:
+        if kind != 'image':
+            continue
+        meta = opts.get('metadata') or {}
+        s_idx = int(lutify_metadata(meta, 'scene', 0) or 0)
+        s_name = str(lutify_metadata(meta, 'scene_name', f'Series {s_idx + 1}') or f'Series {s_idx + 1}')
+        entry = grouped.setdefault(s_idx, (s_name, []))
+        ch_list = entry[1]
+        ch_idx = int(meta.get('channel_index', len(ch_list)))
+        ch_name = str(opts.get('name', f'Channel {ch_idx + 1}'))
+        axes = tuple(str(a) for a in opts.get('axis_labels', ('Y', 'X')))
+        meta_px = lutify_metadata(meta, 'pixel_size_um')
+        px_um = (None, None)
+        if meta_px and len(meta_px) >= 2 and meta_px[-2] and meta_px[-1]:
+            px_um = (float(meta_px[-2]), float(meta_px[-1]))
+        ch_list.append(ChannelSpec(
+            channel_id=f'S{s_idx}:C{ch_idx}:{ch_name}',
+            name=ch_name,
+            index=ch_idx,
+            data=data,
+            axis_labels=axes,
+            pixel_size_um=px_um,
+            scene_index=s_idx,
+            scene_name=s_name,
+            original_name=meta.get('channel_original_name'),
+            wavelength=meta.get('channel_wavelength'),
+            duplicate=bool(meta.get('channel_duplicate', False)),
+        ))
+    return [(s_idx, s_name, chs) for s_idx, (s_name, chs) in grouped.items()]
+
+
+def run_workflow_on_series(
+    path: Path,
+    series_index: int,
+    series_name: str,
+    channels: list[ChannelSpec],
+    workflow: WorkflowDefinition,
+    *,
+    source_id: str | None = None,
+) -> dict:
+    """Execute workflow across all selected frames/projections of one (file, series)."""
+    fp = file_fingerprint(path)
+    src_id = source_id or f"{path.resolve()}::{fp['quick_sha256'] if fp else 'unknown'}"
+    px_um = channels[0].pixel_size_um if channels else (None, None)
+    all_rows: list[dict] = []
+    all_params: list[dict] = []
+    last_res = None
+
+    for slice_info, proj_desc, planes in _extract_series_slices(channels, workflow):
+        res = run_workflow_on_planes(
+            planes, workflow, pixel_size_um=px_um,
+            file_label=path.name, source_id=src_id,
+            series_name=series_name, series_index=series_index,
+            slice_info=slice_info, projection=proj_desc,
+        )
+        all_rows.extend(res['measurements'])
+        all_params.append({
+            'slice': slice_info,
+            'projection': proj_desc,
+            'selected_channel': res['selected_channel'],
+            'channel_id': res['selected_channel_id'],
+            'channel_source': res['channel_source'],
+            'steps': res['effective_params'],
+        })
+        last_res = res
+
+    return {
+        'processed_image': last_res['processed_image'] if last_res else None,
+        'labels': last_res['labels'] if last_res else None,
+        'measurements': all_rows,
+        'effective_params': all_params,
+        'selected_channel': last_res['selected_channel'] if last_res else '',
     }
 
 
 def run_workflow_on_file(path: Path, workflow: WorkflowDefinition) -> dict:
-    """Load a microscopy file lazily, extract 2D channel planes, and execute workflow."""
-    layer_tuples = read_microscopy(str(path))
-    if not layer_tuples:
-        raise ValueError(f'No readable image data in {path.name}')
-    planes = []
-    px_um = (None, None)
-    for idx, (data, opts, kind) in enumerate(layer_tuples):
-        if kind != 'image':
-            continue
-        arr = np.asarray(data[tuple(0 for _ in range(data.ndim - 2))]) if data.ndim > 2 else np.asarray(data)
-        name = opts.get('name', f'Channel {idx + 1}')
-        planes.append((name, arr))
-        if idx == 0:
-            meta_px = (opts.get('metadata') or {}).get('napari_lutify_pixel_size_um')
-            if meta_px and len(meta_px) >= 2 and meta_px[-2] and meta_px[-1]:
-                px_um = (float(meta_px[-2]), float(meta_px[-1]))
-    return run_workflow_on_planes(planes, workflow, pixel_size_um=px_um, file_label=path.name)
+    """Load all series in `path` independently and execute `workflow` across each series."""
+    all_series = load_file_series(path)
+    all_rows = []
+    all_params = []
+    last_res = None
+    for s_idx, s_name, chs in all_series:
+        res = run_workflow_on_series(path, s_idx, s_name, chs, workflow)
+        all_rows.extend(res['measurements'])
+        all_params.append({'series_index': s_idx, 'series_name': s_name, 'slices': res['effective_params']})
+        last_res = res
+    return {
+        'processed_image': last_res['processed_image'] if last_res else None,
+        'labels': last_res['labels'] if last_res else None,
+        'measurements': all_rows,
+        'effective_params': all_params,
+        'selected_channel': last_res['selected_channel'] if last_res else '',
+    }
+
+
+# ---------------------------------------------------------------------------
+# ACID Transactional SQLite Batch Store (Review 1.2)
+# ---------------------------------------------------------------------------
+
+def make_batch_task_key(
+    source_path: Path,
+    fingerprint: dict | None,
+    series_index: int,
+    workflow: WorkflowDefinition,
+) -> str:
+    payload = {
+        'path': str(source_path.resolve()),
+        'fingerprint': fingerprint,
+        'series_index': int(series_index),
+        'workflow': workflow.to_dict(),
+        'algo_version': WORKFLOW_ALGO_VERSION,
+    }
+    blob = json.dumps(payload, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    return hashlib.sha256(blob).hexdigest()
+
+
+class BatchStateStore:
+    """Transactional SQLite store guaranteeing crash-safe, idempotent batch resume."""
+
+    def __init__(self, db_path: Path):
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(str(self.db_path))
+        self._conn.execute('PRAGMA journal_mode=WAL;')
+        self._conn.execute('''
+            CREATE TABLE IF NOT EXISTS batch_tasks (
+                task_key TEXT PRIMARY KEY,
+                source_path TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                series_index INTEGER NOT NULL,
+                series_name TEXT NOT NULL,
+                status TEXT NOT NULL,
+                rows_json TEXT NOT NULL,
+                params_json TEXT NOT NULL,
+                error_text TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        ''')
+        self._conn.commit()
+
+    def close(self):
+        self._conn.close()
+
+    def get_done_keys(self) -> set[str]:
+        cur = self._conn.execute("SELECT task_key FROM batch_tasks WHERE status = 'done'")
+        return {row[0] for row in cur.fetchall()}
+
+    def commit_task(
+        self,
+        *,
+        task_key: str,
+        source_path: str,
+        source_id: str,
+        series_index: int,
+        series_name: str,
+        status: str,
+        rows: list[dict],
+        params: object,
+        error_text: str = '',
+    ):
+        now = datetime.now().isoformat(timespec='seconds')
+        with self._conn:
+            self._conn.execute('''
+                INSERT OR REPLACE INTO batch_tasks
+                (task_key, source_path, source_id, series_index, series_name,
+                 status, rows_json, params_json, error_text, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ''', (
+                task_key,
+                source_path,
+                source_id,
+                int(series_index),
+                series_name,
+                status,
+                json.dumps(rows, ensure_ascii=False),
+                json.dumps(params, ensure_ascii=False),
+                error_text,
+                now,
+            ))
+
+    def load_records_for_keys(self, ordered_keys: list[str]) -> tuple[list[dict], dict[str, object], list[dict]]:
+        """Rebuild all measurement rows, per-task params, and error records from committed SQLite rows."""
+        if not ordered_keys:
+            return [], {}, []
+        placeholders = ','.join('?' for _ in ordered_keys)
+        cur = self._conn.execute(
+            f'SELECT task_key, source_path, series_index, series_name, status, rows_json, params_json, error_text '
+            f'FROM batch_tasks WHERE task_key IN ({placeholders})',
+            ordered_keys,
+        )
+        by_key = {row[0]: row for row in cur.fetchall()}
+        all_rows: list[dict] = []
+        param_logs: dict[str, object] = {}
+        failures: list[dict] = []
+        for tk in ordered_keys:
+            rec = by_key.get(tk)
+            if rec is None:
+                continue
+            _, src_path, s_idx, s_name, status, rows_j, params_j, err_txt = rec
+            unique_key = f'{src_path}::S{s_idx}'
+            if status == 'done':
+                all_rows.extend(json.loads(rows_j))
+                param_logs[unique_key] = {
+                    'source_path': src_path,
+                    'series_index': s_idx,
+                    'series_name': s_name,
+                    'task_key': tk,
+                    'effective_params': json.loads(params_j),
+                }
+            else:
+                failures.append({
+                    'file': src_path,
+                    'series_index': s_idx,
+                    'series_name': s_name,
+                    'task_key': tk,
+                    'error': err_txt,
+                })
+        return all_rows, param_logs, failures
+
+
+def run_batch_sync(
+    files: list[Path],
+    workflow: WorkflowDefinition,
+    output_dir: Path,
+    *,
+    resume: bool = True,
+    pause_event: threading.Event | None = None,
+    cancel_check=None,
+    progress_cb=None,
+    stop_after: int | None = None,
+) -> dict:
+    """Execute a resumable, SQLite-transactional batch workflow over `files`.
+
+    Always rebuilds `batch_results.csv`, `batch_results.xlsx`, `batch_params_log.json`,
+    and `batch_errors.json` from ALL committed SQLite records for the current batch.
+    """
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    db_path = output_dir / 'batch_state.sqlite'
+    if not resume and db_path.exists():
+        db_path.unlink()
+    store = BatchStateStore(db_path)
+    done_keys = store.get_done_keys() if resume else set()
+
+    ordered_keys: list[str] = []
+    executed_now = 0
+    skipped_count = 0
+    done_count = 0
+    cancelled = False
+
+    try:
+        for idx, fpath in enumerate(files):
+            if pause_event is not None:
+                pause_event.wait()
+            if cancel_check is not None and cancel_check():
+                cancelled = True
+                break
+            resolved = fpath.resolve()
+            fp = file_fingerprint(resolved)
+            src_id = f"{resolved}::{fp['quick_sha256'] if fp else 'unknown'}"
+            try:
+                series_list = load_file_series(resolved)
+            except Exception as exc:
+                tk = make_batch_task_key(resolved, fp, 0, workflow)
+                ordered_keys.append(tk)
+                store.commit_task(
+                    task_key=tk, source_path=str(resolved), source_id=src_id,
+                    series_index=0, series_name='Series 1', status='failed',
+                    rows=[], params={}, error_text=str(exc),
+                )
+                if progress_cb:
+                    progress_cb(idx, len(files), fpath.name, f'Failed: {exc}')
+                continue
+
+            file_statuses = []
+            for s_idx, s_name, chs in series_list:
+                if pause_event is not None:
+                    pause_event.wait()
+                if cancel_check is not None and cancel_check():
+                    cancelled = True
+                    break
+                if stop_after is not None and executed_now >= stop_after:
+                    cancelled = True
+                    break
+                tk = make_batch_task_key(resolved, fp, s_idx, workflow)
+                ordered_keys.append(tk)
+                if tk in done_keys:
+                    skipped_count += 1
+                    done_count += 1
+                    file_statuses.append('Skipped (resumed)')
+                    continue
+                if progress_cb:
+                    progress_cb(idx, len(files), fpath.name, f'Running {s_name}…')
+                try:
+                    res = run_workflow_on_series(resolved, s_idx, s_name, chs, workflow, source_id=src_id)
+                    store.commit_task(
+                        task_key=tk, source_path=str(resolved), source_id=src_id,
+                        series_index=s_idx, series_name=s_name, status='done',
+                        rows=res['measurements'], params=res['effective_params'],
+                    )
+                    done_keys.add(tk)
+                    done_count += 1
+                    executed_now += 1
+                    file_statuses.append(f"Done ({len(res['measurements'])} rows)")
+                except Exception as exc:
+                    store.commit_task(
+                        task_key=tk, source_path=str(resolved), source_id=src_id,
+                        series_index=s_idx, series_name=s_name, status='failed',
+                        rows=[], params={}, error_text=str(exc),
+                    )
+                    executed_now += 1
+                    file_statuses.append(f'Failed: {exc}')
+            if progress_cb and file_statuses:
+                progress_cb(idx, len(files), fpath.name, '; '.join(file_statuses))
+            if cancelled:
+                break
+
+        # Rebuild final outputs deterministically from ALL committed SQLite records
+        all_rows, param_logs, failures = store.load_records_for_keys(ordered_keys)
+        if all_rows:
+            export_measurement_rows(output_dir / 'batch_results.xlsx', all_rows)
+            export_measurement_rows(output_dir / 'batch_results.csv', all_rows)
+        else:
+            # Write clean empty CSV header if zero rows so stale files never linger
+            for stale in (output_dir / 'batch_results.csv', output_dir / 'batch_results.xlsx'):
+                if stale.exists():
+                    stale.unlink()
+        (output_dir / 'batch_params_log.json').write_text(
+            json.dumps(param_logs, indent=2, ensure_ascii=False), encoding='utf-8'
+        )
+        if failures:
+            (output_dir / 'batch_errors.json').write_text(
+                json.dumps(failures, indent=2, ensure_ascii=False), encoding='utf-8'
+            )
+        elif (output_dir / 'batch_errors.json').exists():
+            (output_dir / 'batch_errors.json').unlink()
+    finally:
+        store.close()
+
+    return {
+        'rows': len(all_rows),
+        'measurements': all_rows,
+        'completed': done_count,
+        'skipped': skipped_count,
+        'failed': len(failures),
+        'failures': failures,
+        'cancelled': cancelled,
+        'output_dir': str(output_dir),
+        'task_keys': ordered_keys,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -265,7 +880,7 @@ class HistoryManager:
         for entry in self.entries:
             ch = entry.get('channel')
             if ch and ch != last_ch:
-                steps.append(WorkflowStep('select_channel', {'channel': ch}))
+                steps.append(WorkflowStep('select_channel', {'selector_mode': 'name', 'channel': ch}))
                 last_ch = ch
             st = entry['step_type']
             if st in WORKFLOW_STEP_TYPES:
@@ -279,7 +894,7 @@ class HistoryManager:
 class HistoryPanel(QWidget):
     """Collapsible History panel beneath Results with one-click Save as Workflow."""
 
-    open_workflow_requested = Signal(object)   # WorkflowDefinition
+    open_workflow_requested = Signal(object)
 
     def __init__(self, manager: HistoryManager, parent=None):
         super().__init__(parent)
@@ -355,7 +970,9 @@ class _StepEditDialog(QDialog):
             if idx >= 0:
                 self.type_combo.setCurrentIndex(idx)
         self.params_edit = QLineEdit(json.dumps(step.params if step else {}, ensure_ascii=False))
-        self.params_edit.setToolTip('JSON parameter dictionary, e.g. {"sigma": 1.2} or {"method": "Otsu"}')
+        self.params_edit.setToolTip(
+            'JSON parameters, e.g. {"selector_mode": "name", "channel": "488"} or {"selector_mode": "index", "channel_index": 0}'
+        )
         self.units_combo = QComboBox()
         self.units_combo.addItems(('px', 'µm'))
         if step is not None:
@@ -374,7 +991,7 @@ class _StepEditDialog(QDialog):
     def _fill_defaults(self):
         st = self.type_combo.currentData()
         defaults = {
-            'select_channel': {'channel': '488'},
+            'select_channel': {'selector_mode': 'name', 'channel': '488'},
             'rolling_ball': {'radius': 25.0},
             'gaussian': {'sigma': 1.2},
             'median': {'radius': 2.0},
@@ -403,16 +1020,15 @@ class _StepEditDialog(QDialog):
 
 
 class _BatchWorker(QThread):
-    progress = Signal(int, int, str, str)   # (idx, total, filename, status)
+    progress = Signal(int, int, str, str)
     finished_batch = Signal(dict)
 
-    def __init__(self, files: list[Path], workflow: WorkflowDefinition, output_dir: Path,
-                 completed_paths: set[str]):
+    def __init__(self, files: list[Path], workflow: WorkflowDefinition, output_dir: Path, resume: bool):
         super().__init__()
         self.files = files
         self.workflow = workflow
         self.output_dir = output_dir
-        self.completed_paths = set(completed_paths)
+        self.resume = resume
         self._pause_event = threading.Event()
         self._pause_event.set()
         self._cancel = False
@@ -420,7 +1036,7 @@ class _BatchWorker(QThread):
     def pause(self):
         self._pause_event.clear()
 
-    def resume(self):
+    def resume_work(self):
         self._pause_event.set()
 
     def cancel(self):
@@ -428,54 +1044,20 @@ class _BatchWorker(QThread):
         self._pause_event.set()
 
     def run(self):
-        all_rows = []
-        failures = []
-        param_logs = {}
-        checkpoint_path = self.output_dir / 'batch_checkpoint.json'
-        done_files = list(self.completed_paths)
-
-        for idx, fpath in enumerate(self.files):
-            self._pause_event.wait()
-            if self._cancel:
-                break
-            key = str(fpath.resolve())
-            if key in self.completed_paths:
-                self.progress.emit(idx, len(self.files), fpath.name, 'Skipped (resumed)')
-                continue
-            self.progress.emit(idx, len(self.files), fpath.name, 'Running…')
-            try:
-                res = run_workflow_on_file(fpath, self.workflow)
-                all_rows.extend(res['measurements'])
-                param_logs[fpath.name] = res['effective_params']
-                done_files.append(key)
-                checkpoint_path.write_text(json.dumps({'completed': done_files}, indent=2), encoding='utf-8')
-                self.progress.emit(idx, len(self.files), fpath.name, f"Done ({len(res['measurements'])} rows)")
-            except Exception as exc:
-                failures.append({'file': str(fpath), 'error': str(exc)})
-                self.progress.emit(idx, len(self.files), fpath.name, f'Failed: {exc}')
-
-        # Write outputs
-        if all_rows:
-            export_measurement_rows(self.output_dir / 'batch_results.xlsx', all_rows)
-            export_measurement_rows(self.output_dir / 'batch_results.csv', all_rows)
-        if param_logs:
-            (self.output_dir / 'batch_params_log.json').write_text(
-                json.dumps(param_logs, indent=2, ensure_ascii=False), encoding='utf-8'
-            )
-        if failures:
-            (self.output_dir / 'batch_errors.json').write_text(
-                json.dumps(failures, indent=2, ensure_ascii=False), encoding='utf-8'
-            )
-        self.finished_batch.emit({
-            'rows': len(all_rows),
-            'failures': failures,
-            'cancelled': self._cancel,
-            'output_dir': str(self.output_dir),
-        })
+        summary = run_batch_sync(
+            self.files,
+            self.workflow,
+            self.output_dir,
+            resume=self.resume,
+            pause_event=self._pause_event,
+            cancel_check=lambda: self._cancel,
+            progress_cb=lambda idx, total, name, status: self.progress.emit(idx, total, name, status),
+        )
+        self.finished_batch.emit(summary)
 
 
 class BatchRunnerDialog(QDialog):
-    """Folder batch processor with progress, pause/resume, cancel, error log, and checkpoint resume."""
+    """Folder batch processor backed by ACID SQLite checkpointing."""
 
     def __init__(self, workflow: WorkflowDefinition, parent=None):
         super().__init__(parent)
@@ -505,7 +1087,7 @@ class BatchRunnerDialog(QDialog):
 
         self.pattern_edit = QLineEdit('*.nd2;*.tif;*.tiff')
         form.addRow('File Patterns', self.pattern_edit)
-        self.resume_cb = QCheckBox('Resume from previous checkpoint if present in Output Folder')
+        self.resume_cb = QCheckBox('Resume from SQLite checkpoint (rebuilds full CSV/XLSX from committed tasks)')
         self.resume_cb.setChecked(True)
         form.addRow(self.resume_cb)
         layout.addLayout(form)
@@ -562,14 +1144,6 @@ class BatchRunnerDialog(QDialog):
             QMessageBox.information(self, 'Batch Process', 'No matching microscopy files found.')
             return
 
-        completed = set()
-        cp = out_dir / 'batch_checkpoint.json'
-        if self.resume_cb.isChecked() and cp.is_file():
-            try:
-                completed = set(json.loads(cp.read_text(encoding='utf-8')).get('completed', []))
-            except Exception:
-                pass
-
         self.table.setRowCount(len(files))
         for r, f in enumerate(files):
             self.table.setItem(r, 0, QTableWidgetItem(f.name))
@@ -580,7 +1154,7 @@ class BatchRunnerDialog(QDialog):
         self.pause_btn.setEnabled(True)
         self.cancel_btn.setEnabled(True)
 
-        self._worker = _BatchWorker(files, self.workflow, out_dir, completed)
+        self._worker = _BatchWorker(files, self.workflow, out_dir, self.resume_cb.isChecked())
         self._worker.progress.connect(self._on_progress)
         self._worker.finished_batch.connect(self._on_finished)
         self._worker.start()
@@ -588,7 +1162,7 @@ class BatchRunnerDialog(QDialog):
     def _on_progress(self, idx: int, total: int, _name: str, status: str):
         if 0 <= idx < self.table.rowCount():
             self.table.setItem(idx, 1, QTableWidgetItem(status))
-        if status.startswith(('Done', 'Failed', 'Skipped')):
+        if not status.startswith('Running'):
             self.progress.setValue(min(total, idx + 1))
 
     def _toggle_pause(self):
@@ -599,7 +1173,7 @@ class BatchRunnerDialog(QDialog):
             self._worker.pause()
             self.pause_btn.setText('Resume')
         else:
-            self._worker.resume()
+            self._worker.resume_work()
             self.pause_btn.setText('Pause')
 
     def _cancel(self):
@@ -614,21 +1188,21 @@ class BatchRunnerDialog(QDialog):
         self._paused = False
         msg = f"Batch finished: {summary['rows']} measurement rows exported to:\n{summary['output_dir']}"
         if summary['failures']:
-            msg += f"\n\n{len(summary['failures'])} file(s) failed (logged to batch_errors.json)."
+            msg += f"\n\n{len(summary['failures'])} task(s) failed (logged to batch_errors.json)."
         if summary['cancelled']:
-            msg += '\n\nBatch was cancelled; checkpoint saved for resume.'
+            msg += '\n\nBatch was cancelled safely at task boundary; SQLite state saved for resume.'
         QMessageBox.information(self, 'Batch Process Complete', msg)
 
 
 class WorkflowEditorDialog(QDialog):
-    """Visual workflow editor matching Section X with step toggles, editing, save/load, and batch launch."""
+    """Visual workflow editor with explicit frame/projection scope, step editing, and batch launch."""
 
-    run_current_requested = Signal(object)   # WorkflowDefinition
+    run_current_requested = Signal(object)
 
     def __init__(self, workflow: WorkflowDefinition | None = None, parent=None):
         super().__init__(parent)
         self.workflow = workflow or WorkflowDefinition('Crystal Analysis', [
-            WorkflowStep('select_channel', {'channel': '488'}),
+            WorkflowStep('select_channel', {'selector_mode': 'name', 'channel': '488'}),
             WorkflowStep('rolling_ball', {'radius': 25.0}, units='px'),
             WorkflowStep('gaussian', {'sigma': 1.2}, units='px'),
             WorkflowStep('threshold', {'method': 'Otsu', 'fill_holes': True}),
@@ -636,7 +1210,7 @@ class WorkflowEditorDialog(QDialog):
             WorkflowStep('measure', {}),
         ])
         self.setWindowTitle('Workflow Editor & Batch Process')
-        self.resize(620, 440)
+        self.resize(650, 480)
         layout = QVBoxLayout(self)
 
         top = QHBoxLayout()
@@ -647,6 +1221,30 @@ class WorkflowEditorDialog(QDialog):
         load_btn.clicked.connect(self._load)
         top.addWidget(load_btn)
         layout.addLayout(top)
+
+        # Explicit Frame / Projection scope bar
+        scope_row = QHBoxLayout()
+        scope_row.addWidget(QLabel('Frames:'))
+        self.frame_mode_combo = QComboBox()
+        for code, label in (('all', 'All Frames / Slices'), ('first', 'First Plane Only'),
+                            ('range', 'Frame Range'), ('projection', 'Projection')):
+            self.frame_mode_combo.addItem(label, code)
+        idx = self.frame_mode_combo.findData(self.workflow.frame_mode)
+        if idx >= 0:
+            self.frame_mode_combo.setCurrentIndex(idx)
+        scope_row.addWidget(self.frame_mode_combo)
+
+        self.proj_axis_combo = QComboBox()
+        self.proj_axis_combo.addItems(('Z', 'T'))
+        self.proj_axis_combo.setCurrentText(self.workflow.projection_axis)
+        self.proj_mode_combo = QComboBox()
+        self.proj_mode_combo.addItems(('none', 'max', 'mean', 'min', 'median'))
+        self.proj_mode_combo.setCurrentText(self.workflow.projection_mode)
+        scope_row.addWidget(QLabel('Proj:'))
+        scope_row.addWidget(self.proj_axis_combo)
+        scope_row.addWidget(self.proj_mode_combo)
+        scope_row.addStretch(1)
+        layout.addLayout(scope_row)
 
         self.tree = QTreeWidget(self)
         self.tree.setColumnCount(3)
@@ -749,11 +1347,14 @@ class WorkflowEditorDialog(QDialog):
             self._refresh()
             self.tree.setCurrentItem(self.tree.topLevelItem(new_idx))
 
-    def _sync_name(self):
+    def _sync_fields(self):
         self.workflow.name = self.name_edit.text().strip() or 'Workflow'
+        self.workflow.frame_mode = self.frame_mode_combo.currentData() or 'all'
+        self.workflow.projection_axis = self.proj_axis_combo.currentText()
+        self.workflow.projection_mode = self.proj_mode_combo.currentText()
 
     def _save(self):
-        self._sync_name()
+        self._sync_fields()
         path, _ = QFileDialog.getSaveFileName(self, 'Save Workflow', f'{self.workflow.name}.lutify-workflow.json', 'Workflow JSON (*.json)')
         if path:
             self.workflow.save(path)
@@ -764,15 +1365,20 @@ class WorkflowEditorDialog(QDialog):
             try:
                 self.workflow = WorkflowDefinition.load(path)
                 self.name_edit.setText(self.workflow.name)
+                idx = self.frame_mode_combo.findData(self.workflow.frame_mode)
+                if idx >= 0:
+                    self.frame_mode_combo.setCurrentIndex(idx)
+                self.proj_axis_combo.setCurrentText(self.workflow.projection_axis)
+                self.proj_mode_combo.setCurrentText(self.workflow.projection_mode)
                 self._refresh()
             except Exception as exc:
                 QMessageBox.warning(self, 'Could Not Load Workflow', str(exc))
 
     def _run_current(self):
-        self._sync_name()
+        self._sync_fields()
         self.run_current_requested.emit(self.workflow)
 
     def _run_batch(self):
-        self._sync_name()
+        self._sync_fields()
         dlg = BatchRunnerDialog(self.workflow, parent=self)
         dlg.exec()

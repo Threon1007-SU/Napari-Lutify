@@ -946,7 +946,8 @@ class ROIManagerWidget(QWidget):
         self.header.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.header.setText('ROI Manager (0)')
         self.header.toggled.connect(self._toggle)
-        hdr.addWidget(self.header, 1)
+        hdr.addWidget(self.header)
+        hdr.addStretch(1)
 
         self.add_btn = QToolButton()
         self.add_btn.setText('+')

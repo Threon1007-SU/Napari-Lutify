@@ -21,7 +21,7 @@ from scipy.signal import correlate, find_peaks, hilbert, savgol_filter
 
 from ._display_tools import _axis_index, _layer_pixel_size_um, extract_2d_plane
 from ._lut_controls import channel_presentation
-from ._reader import get_frame_timestamps
+from ._reader import get_frame_timestamps, lutify_metadata
 
 
 NORMALIZATION_MODES = (
@@ -105,12 +105,191 @@ class TraceSummary:
 # Pure Signal Processing & Extraction Engine
 # ---------------------------------------------------------------------------
 
+def _slice_index_for_frame(spec: dict, frame: int) -> tuple:
+    """Build a multidimensional index tuple yielding a single 2D spatial plane."""
+    ndim = len(spec['shape'])
+    spatial_ndim = 3 if spec['rgb'] else 2
+    n_non_spatial = max(0, ndim - spatial_ndim)
+    idx = []
+    for ax in range(n_non_spatial):
+        if ax == spec['t_ax']:
+            idx.append(int(np.clip(frame, 0, spec['shape'][ax] - 1)))
+        elif ax == spec['z_ax'] and spec['z_index'] is not None:
+            idx.append(int(np.clip(spec['z_index'], 0, spec['shape'][ax] - 1)))
+        else:
+            idx.append(int(np.clip(spec['fixed_steps'].get(ax, 0), 0, spec['shape'][ax] - 1)))
+    return tuple(idx)
+
+
+def build_trace_extraction_plan(
+    layers: list,
+    rois: list,
+    *,
+    z_index: int | None = None,
+    frame_range: tuple[int, int] | None = None,
+    dims=None,
+) -> dict:
+    """Snapshot immutable layer/ROI parameters on the UI thread for background extraction."""
+    if not layers or not rois:
+        return {
+            'empty': True,
+            'frames': np.array([], dtype=int),
+            'times': np.array([], dtype=float),
+            'time_unit': 'Frame',
+            'channels': [],
+            'roi_meta': {},
+            'roi_coords': {},
+            'channel_specs': [],
+        }
+    ref = layers[0]
+    t_ax = _axis_index(ref, ('t', 'time'))
+    data0 = ref.data[0] if ref.multiscale else ref.data
+    n_t = int(data0.shape[t_ax]) if t_ax is not None else 1
+    start_f = max(0, frame_range[0]) if frame_range else 0
+    end_f = min(n_t - 1, frame_range[1]) if frame_range else (n_t - 1)
+    frames = np.arange(start_f, end_f + 1, dtype=int)
+    full_times, time_unit = get_frame_timestamps(ref, n_t)
+    times = full_times[frames] if len(full_times) >= n_t else frames.astype(float)
+
+    plane0 = extract_2d_plane(ref, t_index=start_f, z_index=z_index, dims=dims)
+    shape_2d = plane0.shape[:2]
+    roi_coords = {}
+    roi_meta = {}
+    for roi in rois:
+        mask = roi.to_mask(shape_2d)
+        roi_coords[roi.roi_id] = np.nonzero(mask)
+        roi_meta[roi.roi_id] = {'name': roi.name, 'color': roi.color, 'group': roi.group}
+
+    channel_specs = []
+    channels = []
+    for layer in layers:
+        ch_name = channel_presentation(layer)[0]
+        channels.append(ch_name)
+        raw_arr = layer.data[0] if layer.multiscale else layer.data
+        spatial_ndim = 3 if layer.rgb else 2
+        n_non_spatial = max(0, raw_arr.ndim - spatial_ndim)
+        fixed_steps = {}
+        if dims is not None:
+            offset = dims.ndim - layer.ndim
+            for ax in range(n_non_spatial):
+                d_ax = ax + offset
+                if 0 <= d_ax < len(dims.current_step):
+                    fixed_steps[ax] = int(dims.current_step[d_ax])
+        for ax in range(n_non_spatial):
+            fixed_steps.setdefault(ax, 0)
+        src_path = getattr(getattr(layer, 'source', None), 'path', None)
+        scene_id = lutify_metadata(getattr(layer, 'metadata', {}), 'scene', 0)
+        source_group = (str(src_path) if src_path else f'mem:{id(raw_arr)}', scene_id)
+        channel_specs.append({
+            'channel': ch_name,
+            'data': raw_arr,
+            'shape': tuple(int(s) for s in raw_arr.shape),
+            'rgb': bool(layer.rgb),
+            't_ax': _axis_index(layer, ('t', 'time')),
+            'z_ax': _axis_index(layer, ('z', 'depth')),
+            'z_index': z_index,
+            'fixed_steps': fixed_steps,
+            'source_group': source_group,
+        })
+
+    return {
+        'empty': False,
+        'frames': frames,
+        'times': times,
+        'time_unit': time_unit,
+        'channels': channels,
+        'roi_meta': roi_meta,
+        'roi_coords': roi_coords,
+        'channel_specs': channel_specs,
+    }
+
+
+def iter_multi_roi_traces_from_plan(plan: dict, *, chunk_size: int = 1):
+    """Generator extracting multi-ROI traces frame-by-frame with joint Dask scheduling.
+
+    Yields ``(done_frames, total_frames)`` for UI progress & cooperative cancellation,
+    and returns the complete trace dictionary.
+    """
+    if plan.get('empty'):
+        return {
+            'frames': plan['frames'],
+            'times': plan['times'],
+            'time_unit': plan['time_unit'],
+            'channels': [],
+            'roi_meta': {},
+            'raw': {},
+        }
+    frames = plan['frames']
+    channels = plan['channels']
+    roi_meta = plan['roi_meta']
+    roi_coords = plan['roi_coords']
+    specs = plan['channel_specs']
+    total = len(frames)
+    raw = {(rid, ch): np.full(total, np.nan, dtype=np.float64) for rid in roi_meta for ch in channels}
+
+    # Group channels sharing the same underlying source so Dask schedules their frame reads jointly.
+    source_groups: list[list[dict]] = []
+    group_map: dict[tuple, list[dict]] = {}
+    for spec in specs:
+        grp = group_map.get(spec['source_group'])
+        if grp is None:
+            grp = []
+            group_map[spec['source_group']] = grp
+            source_groups.append(grp)
+        grp.append(spec)
+
+    step = max(1, int(chunk_size))
+    dask_mod = None
+    for start in range(0, total, step):
+        end = min(total, start + step)
+        batch_indices = range(start, end)
+        for grp in source_groups:
+            dask_items = []
+            eager_items = []
+            for i in batch_indices:
+                frame = int(frames[i])
+                for spec in grp:
+                    idx = _slice_index_for_frame(spec, frame)
+                    sliced = spec['data'][idx] if idx else spec['data']
+                    if hasattr(sliced, 'compute') and hasattr(sliced, '__dask_graph__'):
+                        dask_items.append((i, spec, sliced))
+                    else:
+                        eager_items.append((i, spec, np.asarray(sliced)))
+            if dask_items:
+                if dask_mod is None:
+                    import dask as dask_mod
+                computed = dask_mod.compute(*(item[2] for item in dask_items))
+                for (i, spec, _), arr in zip(dask_items, computed):
+                    eager_items.append((i, spec, np.asarray(arr)))
+            for i, spec, plane in eager_items:
+                if spec['rgb'] and plane.ndim == 3:
+                    plane = plane[..., :3].mean(axis=-1)
+                ch = spec['channel']
+                for rid, (rr, cc) in roi_coords.items():
+                    if len(rr):
+                        vals = plane[rr, cc].astype(np.float64)
+                        fin = vals[np.isfinite(vals)]
+                        if fin.size:
+                            raw[(rid, ch)][i] = float(fin.mean())
+        yield (end, total)
+
+    return {
+        'frames': frames,
+        'times': plan['times'],
+        'time_unit': plan['time_unit'],
+        'channels': channels,
+        'roi_meta': roi_meta,
+        'raw': raw,
+    }
+
+
 def extract_multi_roi_traces(
     layers: list,
     rois: list,
     *,
     z_index: int | None = None,
     frame_range: tuple[int, int] | None = None,
+    dims=None,
 ) -> dict:
     """Extract per-frame raw mean fluorescence for all ROIs across all channels.
 
@@ -122,49 +301,15 @@ def extract_multi_roi_traces(
       'roi_meta': dict[roi_id -> {'name', 'color', 'group'}]
       'raw': dict[(roi_id, channel) -> np.ndarray[float64]]
     """
-    if not layers or not rois:
-        return {'frames': np.array([], dtype=int), 'times': np.array([], dtype=float),
-                'time_unit': 'Frame', 'channels': [], 'roi_meta': {}, 'raw': {}}
-    ref = layers[0]
-    t_ax = _axis_index(ref, ('t', 'time'))
-    data0 = ref.data[0] if ref.multiscale else ref.data
-    n_t = int(data0.shape[t_ax]) if t_ax is not None else 1
-    start_f = max(0, frame_range[0]) if frame_range else 0
-    end_f = min(n_t - 1, frame_range[1]) if frame_range else (n_t - 1)
-    frames = np.arange(start_f, end_f + 1, dtype=int)
-    full_times, time_unit = get_frame_timestamps(ref, n_t)
-    times = full_times[frames] if len(full_times) >= n_t else frames.astype(float)
-
-    plane0 = extract_2d_plane(ref, t_index=start_f, z_index=z_index)
-    shape = plane0.shape[:2]
-    masks = {roi.roi_id: roi.to_mask(shape) for roi in rois}
-    coords = {rid: np.nonzero(m) for rid, m in masks.items()}
-
-    channels = [channel_presentation(l)[0] for l in layers]
-    roi_meta = {r.roi_id: {'name': r.name, 'color': r.color, 'group': r.group} for r in rois}
-    raw = {(r.roi_id, ch): np.full(len(frames), np.nan, dtype=np.float64) for r in rois for ch in channels}
-
-    for ch, layer in zip(channels, layers):
-        for i, frame in enumerate(frames):
-            plane = extract_2d_plane(layer, t_index=int(frame), z_index=z_index)
-            if layer.rgb and plane.ndim == 3:
-                plane = plane[..., :3].mean(axis=-1)
-            for roi in rois:
-                rr, cc = coords[roi.roi_id]
-                if len(rr):
-                    vals = plane[rr, cc].astype(np.float64)
-                    fin = vals[np.isfinite(vals)]
-                    if fin.size:
-                        raw[(roi.roi_id, ch)][i] = float(fin.mean())
-
-    return {
-        'frames': frames,
-        'times': times,
-        'time_unit': time_unit,
-        'channels': channels,
-        'roi_meta': roi_meta,
-        'raw': raw,
-    }
+    plan = build_trace_extraction_plan(
+        layers, rois, z_index=z_index, frame_range=frame_range, dims=dims,
+    )
+    gen = iter_multi_roi_traces_from_plan(plan)
+    try:
+        while True:
+            next(gen)
+    except StopIteration as stop:
+        return stop.value
 
 
 def compute_baseline_f0(
@@ -942,6 +1087,7 @@ class TimeTracePanel(QWidget):
     frame_selected = Signal(int)
     recompute_requested = Signal()
     close_requested = Signal()
+    cancel_requested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1070,6 +1216,20 @@ class TimeTracePanel(QWidget):
         row2.addStretch(1)
         root.addLayout(row2)
 
+        # Background extraction progress bar (hidden when idle)
+        self._loading_bar = QWidget(self)
+        lb_row = QHBoxLayout(self._loading_bar)
+        lb_row.setContentsMargins(0, 0, 0, 0)
+        lb_row.setSpacing(6)
+        self._loading_label = QLabel('')
+        self._cancel_loading_btn = QToolButton()
+        self._cancel_loading_btn.setText('Cancel')
+        self._cancel_loading_btn.clicked.connect(self.cancel_requested.emit)
+        lb_row.addWidget(self._loading_label, 1)
+        lb_row.addWidget(self._cancel_loading_btn)
+        self._loading_bar.hide()
+        root.addWidget(self._loading_bar)
+
         # Plot canvas
         self.canvas = TimeTraceCanvas(self)
         self.canvas.frame_clicked.connect(self.frame_selected.emit)
@@ -1090,6 +1250,11 @@ class TimeTracePanel(QWidget):
     @property
     def events(self) -> list[ExperimentalEvent]:
         return list(self._events)
+
+    def set_loading(self, busy: bool, message: str = ''):
+        self._loading_label.setText(message)
+        self._cancel_loading_btn.setVisible(bool(busy))
+        self._loading_bar.setVisible(bool(busy or message))
 
     def set_events(self, events: list[ExperimentalEvent]):
         self._events = list(events)

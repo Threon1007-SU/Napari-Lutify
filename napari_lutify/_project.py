@@ -1,4 +1,4 @@
-"""Project persistence (.lutify), atomic auto-save, crash recovery, version history, and relinking (Section IX)."""
+"""Project persistence (.lutify), content-addressed immutable assets, atomic auto-save, and crash recovery (Section IX)."""
 
 from __future__ import annotations
 
@@ -7,23 +7,23 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
+import uuid
 import zipfile
 
 import numpy as np
 from napari.layers import Image, Labels, Points, Shapes
 from qtpy.QtCore import Qt
 from qtpy.QtWidgets import (
-    QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QHeaderView,
-    QLabel, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QTableWidget,
-    QTableWidgetItem, QTextEdit, QVBoxLayout,
+    QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel,
+    QListWidget, QListWidgetItem, QPushButton, QTableWidget, QTableWidgetItem,
+    QTextEdit, QVBoxLayout,
 )
 
 from ._lut_controls import _BASE_COLORMAPS, _DISPLAY_FLAGS
 from ._reader import lutify_metadata
 
 
-PROJECT_SCHEMA_VERSION = 1
+PROJECT_SCHEMA_VERSION = 2
 MAX_RECENT_PROJECTS = 12
 MAX_VERSION_SNAPSHOTS = 15
 
@@ -89,9 +89,145 @@ def file_fingerprint(path: str | Path | None) -> dict | None:
 
 def _atomic_write_text(path: Path, text: str):
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + '.tmp')
-    tmp.write_text(text, encoding='utf-8')
-    os.replace(tmp, path)
+    tmp = path.with_name(f'{path.name}.{uuid.uuid4().hex[:8]}.tmp')
+    try:
+        tmp.write_text(text, encoding='utf-8')
+        os.replace(tmp, path)
+    except Exception:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def _array_content_hash(arr: np.ndarray) -> str:
+    """Deterministic content hash for immutable asset deduplication."""
+    contiguous = np.ascontiguousarray(arr)
+    h = hashlib.sha256()
+    h.update(contiguous.dtype.str.encode('ascii'))
+    h.update(repr(contiguous.shape).encode('ascii'))
+    h.update(memoryview(contiguous))
+    return h.hexdigest()[:32]
+
+
+def cleanup_temp_files(directory: Path) -> None:
+    """Remove any leftover temporary project/asset files after a cancelled write."""
+    if not directory.is_dir():
+        return
+    for pattern in ('*.tmp', '*.tmp.npz'):
+        for p in directory.glob(pattern):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def write_immutable_asset(
+    arr: np.ndarray,
+    assets_dir: Path,
+    prefix: str = 'asset',
+    *,
+    cancel_check=None,
+) -> tuple[str, str]:
+    """Write an immutable content-addressed `.npz` asset, reusing untouched if unchanged.
+
+    Writes to a temp file, verifies readability + shape/dtype integrity, then atomically
+    promotes into `assets_dir`. Cleans temp files on any error or cancellation.
+    Returns (filename, content_sha256).
+    """
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    if cancel_check is not None and cancel_check():
+        raise InterruptedError('Project save cancelled')
+    digest = _array_content_hash(arr)
+    fname = f'{prefix}_{digest}.npz'
+    target = assets_dir / fname
+    if target.is_file():
+        # Reuse existing immutable asset without re-compressing or overwriting
+        return fname, digest
+
+    tmp = assets_dir / f'.{fname}.{uuid.uuid4().hex[:8]}.tmp.npz'
+    try:
+        with open(tmp, 'wb') as fh:
+            np.savez_compressed(fh, data=arr)
+        if cancel_check is not None and cancel_check():
+            raise InterruptedError('Project save cancelled')
+        # Verify integrity before promoting
+        with np.load(tmp) as check:
+            loaded = check['data']
+            if loaded.shape != arr.shape or loaded.dtype != arr.dtype:
+                raise OSError(f'Asset integrity check failed for {fname}')
+        if cancel_check is not None and cancel_check():
+            raise InterruptedError('Project save cancelled')
+        os.replace(tmp, target)
+    except BaseException:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        raise
+    return fname, digest
+
+
+def resolve_assets_dir(manifest: dict, project_file: Path) -> Path:
+    """Resolve the shared immutable asset root for a project or any of its history snapshots."""
+    rel = manifest.get('assets_root_relative')
+    if rel:
+        cand = (project_file.parent / rel).resolve()
+        if cand.is_dir():
+            return cand
+    abs_root = manifest.get('assets_root')
+    if abs_root:
+        cand = Path(abs_root)
+        if cand.is_dir():
+            return cand
+    direct = project_file.with_suffix('.lutify.assets')
+    if direct.is_dir():
+        return direct
+    # If loading a snapshot inside `<stem>.lutify.history/`, look at sibling `<stem>.lutify.assets`
+    if project_file.parent.name.endswith('.lutify.history'):
+        sibling = project_file.parent.with_suffix('.assets')
+        if sibling.is_dir():
+            return sibling
+    return direct
+
+
+def _referenced_assets_in_manifest(manifest: dict) -> set[str]:
+    refs: set[str] = set()
+    for fentry in manifest.get('files', []):
+        for sc in (fentry.get('scenes') or {}).values():
+            for ann in sc.get('annotations', []):
+                asset = ann.get('asset')
+                if asset:
+                    refs.add(str(asset))
+    return refs
+
+
+def prune_unreferenced_assets(project_path: Path, assets_dir: Path):
+    """Garbage-collect only assets referenced by ZERO retained manifests (current + all history snapshots)."""
+    if not assets_dir.is_dir():
+        return
+    keep: set[str] = set()
+    manifests = [project_path]
+    hist_dir = project_path.with_suffix('.lutify.history')
+    if hist_dir.is_dir():
+        manifests.extend(hist_dir.glob('*.lutify'))
+    for mp in manifests:
+        if mp.is_file():
+            try:
+                data = json.loads(mp.read_text(encoding='utf-8'))
+                keep.update(_referenced_assets_in_manifest(data))
+            except Exception:
+                # If any manifest is unreadable, abort GC conservatively so we never delete live assets
+                return
+    for candidate in assets_dir.glob('*.npz'):
+        if candidate.name not in keep:
+            try:
+                candidate.unlink()
+            except OSError:
+                pass
 
 
 def _serialize_channel(layer: Image) -> dict:
@@ -112,21 +248,30 @@ def _serialize_channel(layer: Image) -> dict:
         'log': bool(flags.get('log', False)),
         'scope': str(flags.get('scope', 'frame')),
         'scale': [float(v) for v in layer.scale],
+        'translate': [float(v) for v in layer.translate],
         'units': [str(u) for u in layer.units],
         'properties': lutify_metadata(layer.metadata, 'properties') or {},
         'sensor_max': lutify_metadata(layer.metadata, 'sensor_max'),
     }
 
 
-def _serialize_annotation(layer, assets_dir: Path, asset_counter: list[int]) -> dict | None:
+def _snapshot_annotation(layer) -> dict | None:
+    """Capture an annotation's metadata and array snapshot on the UI thread (zero disk I/O)."""
     base = {
         'name': layer.name,
         'visible': bool(layer.visible),
         'opacity': float(layer.opacity),
         'scale': [float(v) for v in layer.scale],
+        'translate': [float(v) for v in layer.translate],
         'units': [str(u) for u in layer.units],
         'axis_labels': [str(a) for a in layer.axis_labels],
     }
+    try:
+        aff = np.asarray(layer.affine.affine_matrix, dtype=float)
+        if aff.shape == (layer.ndim + 1, layer.ndim + 1) and not np.allclose(aff, np.eye(layer.ndim + 1)):
+            base['affine'] = aff.tolist()
+    except Exception:
+        pass
     if isinstance(layer, Shapes):
         return {
             **base,
@@ -143,62 +288,38 @@ def _serialize_annotation(layer, assets_dir: Path, asset_counter: list[int]) -> 
             'size': np.asarray(layer.size, dtype=float).tolist() if len(layer.data) else [],
         }
     if isinstance(layer, Labels):
-        asset_counter[0] += 1
-        fname = f'labels_{asset_counter[0]:03d}.npz'
-        assets_dir.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(assets_dir / fname, data=np.asarray(layer.data))
         return {
             **base,
             'type': 'labels',
-            'asset': fname,
+            '_pending_array': np.array(layer.data, copy=True),
+            '_asset_prefix': 'labels',
         }
     if isinstance(layer, Image):
-        asset_counter[0] += 1
-        fname = f'child_image_{asset_counter[0]:03d}.npz'
-        assets_dir.mkdir(parents=True, exist_ok=True)
-        arr = np.asarray(layer.data[0] if layer.multiscale else layer.data)
-        np.savez_compressed(assets_dir / fname, data=arr)
+        arr = np.array(layer.data[0] if layer.multiscale else layer.data, copy=True)
         return {
             **base,
             'type': 'child_image',
-            'asset': fname,
+            '_pending_array': arr,
+            '_asset_prefix': 'child_image',
             'colormap': layer.colormap.name,
             'contrast_limits': [float(v) for v in layer.contrast_limits],
             'gamma': float(layer.gamma),
             'processing_history': lutify_metadata(layer.metadata, 'processing_history') or [],
+            'source_frame_indices': lutify_metadata(layer.metadata, 'source_frame_indices'),
         }
     return None
 
 
-def save_project(
-    path: str | Path,
-    browser,
-    *,
-    notes: str = '',
-    create_version_snapshot: bool = True,
-) -> Path:
-    """Save the complete workstation state to a `.lutify` manifest + optional `.lutify.assets/`."""
-    proj_path = Path(path)
-    if proj_path.suffix.lower() != '.lutify':
-        proj_path = proj_path.with_suffix('.lutify')
-    proj_path.parent.mkdir(parents=True, exist_ok=True)
-    assets_dir = proj_path.with_suffix('.lutify.assets')
-    asset_counter = [0]
-
-    # Capture active scene camera/dims first
+def snapshot_project_state(browser, *, notes: str = '') -> dict:
+    """Capture a pure-Python/NumPy snapshot of workstation state on the UI thread for safe background saving."""
     if browser._running:
         browser._capture_view()
 
-    files_payload = []
+    files_snapshot = []
     for key, group in browser._groups.items():
         if not group.path:
             continue
-        raw_p = Path(group.path)
-        try:
-            rel_p = os.path.relpath(str(raw_p), str(proj_path.parent))
-        except ValueError:
-            rel_p = None
-        scenes_payload = {}
+        scenes_snapshot = {}
         for s_key, scene in group.scenes.items():
             view = scene.view
             view_dict = None
@@ -213,11 +334,11 @@ def save_project(
                 }
             annotations = []
             for layer in scene.annotations:
-                item = _serialize_annotation(layer, assets_dir, asset_counter)
+                item = _snapshot_annotation(layer)
                 if item is not None:
                     annotations.append(item)
             scene_rois = [r.to_dict() for r in browser.roi_model.rois_for_scene((key, s_key))]
-            scenes_payload[str(s_key)] = {
+            scenes_snapshot[str(s_key)] = {
                 'scene_key': s_key,
                 'name': scene.name,
                 'active_channel': (lutify_metadata(scene.channel.metadata, 'name') or scene.channel.name) if scene.channel is not None else None,
@@ -226,22 +347,18 @@ def save_project(
                 'annotations': annotations,
                 'rois': scene_rois,
             }
-        files_payload.append({
+        files_snapshot.append({
             'name': group.name,
-            'path': str(raw_p),
-            'relative_path': rel_p,
-            'fingerprint': file_fingerprint(raw_p),
+            'path': str(Path(group.path)),
             'active_scene': group.active_scene,
             'expanded': bool(group.expanded),
             'is_current': (key == browser._current),
-            'scenes': scenes_payload,
+            'scenes': scenes_snapshot,
         })
 
-    manifest = {
-        'schema_version': PROJECT_SCHEMA_VERSION,
-        'saved_at': datetime.now().isoformat(timespec='seconds'),
+    return {
         'notes': notes,
-        'files': files_payload,
+        'files': files_snapshot,
         'measurements_config': browser.roi_model.config.to_dict(),
         'experimental_events': [ev.to_dict() for ev in browser.time_trace_panel.events],
         'operation_history': list(browser.history_manager.entries),
@@ -251,23 +368,133 @@ def save_project(
             for ins in browser.pinned_insets
         ],
     }
+
+
+def write_project_snapshot(
+    path: str | Path,
+    snapshot: dict,
+    *,
+    create_version_snapshot: bool = True,
+    shared_assets_dir: Path | None = None,
+    cancel_check=None,
+) -> Path:
+    """Persist a UI-thread snapshot to disk (thread-safe: no Qt access).
+
+    Only compresses changed assets (content-addressed deduplication), verifies every
+    asset before committing the manifest atomically, and cleans up temp files if cancelled.
+    """
+    proj_path = Path(path).resolve()
+    if proj_path.suffix.lower() != '.lutify':
+        proj_path = proj_path.with_suffix('.lutify')
+    proj_path.parent.mkdir(parents=True, exist_ok=True)
+    assets_dir = (shared_assets_dir or proj_path.with_suffix('.lutify.assets')).resolve()
+
+    files_payload = []
+    for fentry in snapshot.get('files', []):
+        if cancel_check is not None and cancel_check():
+            cleanup_temp_files(assets_dir)
+            raise InterruptedError('Project save cancelled')
+        raw_p = Path(fentry['path'])
+        try:
+            rel_p = os.path.relpath(str(raw_p), str(proj_path.parent))
+        except ValueError:
+            rel_p = None
+        scenes_payload = {}
+        for sk_str, sc in fentry.get('scenes', {}).items():
+            anns_out = []
+            for ann in sc.get('annotations', []):
+                if '_pending_array' in ann:
+                    arr = ann['_pending_array']
+                    prefix = ann.get('_asset_prefix', 'asset')
+                    fname, digest = write_immutable_asset(arr, assets_dir, prefix=prefix, cancel_check=cancel_check)
+                    item = {k: v for k, v in ann.items() if not k.startswith('_')}
+                    item['asset'] = fname
+                    item['asset_sha256'] = digest
+                    anns_out.append(item)
+                else:
+                    anns_out.append(dict(ann))
+            scenes_payload[sk_str] = {
+                **sc,
+                'annotations': anns_out,
+            }
+        files_payload.append({
+            'name': fentry['name'],
+            'path': str(raw_p),
+            'relative_path': rel_p,
+            'fingerprint': file_fingerprint(raw_p),
+            'active_scene': fentry['active_scene'],
+            'expanded': bool(fentry['expanded']),
+            'is_current': bool(fentry['is_current']),
+            'scenes': scenes_payload,
+        })
+
+    if cancel_check is not None and cancel_check():
+        cleanup_temp_files(assets_dir)
+        raise InterruptedError('Project save cancelled')
+
+    try:
+        rel_assets = os.path.relpath(str(assets_dir), str(proj_path.parent))
+    except ValueError:
+        rel_assets = None
+
+    manifest = {
+        'schema_version': PROJECT_SCHEMA_VERSION,
+        'saved_at': datetime.now().isoformat(timespec='seconds'),
+        'assets_root': str(assets_dir),
+        'assets_root_relative': rel_assets,
+        'notes': snapshot.get('notes', ''),
+        'files': files_payload,
+        'measurements_config': snapshot.get('measurements_config'),
+        'experimental_events': snapshot.get('experimental_events', []),
+        'operation_history': snapshot.get('operation_history', []),
+        'pinned_insets': snapshot.get('pinned_insets', []),
+    }
+
     text = json.dumps(manifest, indent=2, ensure_ascii=False)
     _atomic_write_text(proj_path, text)
 
-    # Save version history snapshot
     if create_version_snapshot:
         hist_dir = proj_path.with_suffix('.lutify.history')
         hist_dir.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+        stamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
         snap = hist_dir / f'{proj_path.stem}_{stamp}.lutify'
-        _atomic_write_text(snap, text)
+        snap_manifest = json.loads(text)
+        try:
+            snap_manifest['assets_root_relative'] = os.path.relpath(str(assets_dir), str(hist_dir))
+        except ValueError:
+            snap_manifest['assets_root_relative'] = None
+        for fentry in snap_manifest.get('files', []):
+            if fentry.get('path'):
+                try:
+                    fentry['relative_path'] = os.path.relpath(str(fentry['path']), str(hist_dir))
+                except ValueError:
+                    pass
+        _atomic_write_text(snap, json.dumps(snap_manifest, indent=2, ensure_ascii=False))
         snaps = sorted(hist_dir.glob('*.lutify'))
         for old in snaps[:-MAX_VERSION_SNAPSHOTS]:
             try:
                 old.unlink()
             except OSError:
                 pass
+        prune_unreferenced_assets(proj_path, assets_dir)
     return proj_path
+
+
+def save_project(
+    path: str | Path,
+    browser,
+    *,
+    notes: str = '',
+    create_version_snapshot: bool = True,
+    shared_assets_dir: Path | None = None,
+) -> Path:
+    """Save the complete workstation state using immutable content-addressed assets and atomic writes."""
+    snap = snapshot_project_state(browser, notes=notes)
+    return write_project_snapshot(
+        path, snap,
+        create_version_snapshot=create_version_snapshot,
+        shared_assets_dir=shared_assets_dir,
+    )
 
 
 def resolve_project_files(manifest: dict, project_dir: Path, parent_widget=None) -> dict[str, str]:
@@ -282,6 +509,7 @@ def resolve_project_files(manifest: dict, project_dir: Path, parent_widget=None)
             candidates.append(Path(orig))
         if rel:
             candidates.append((project_dir / rel).resolve())
+            candidates.append((project_dir.parent / rel).resolve())
         if orig:
             candidates.append(project_dir / Path(orig).name)
         found = next((str(c) for c in candidates if c.is_file()), None)
@@ -298,33 +526,36 @@ def resolve_project_files(manifest: dict, project_dir: Path, parent_widget=None)
 
 
 def pack_project(project_path: str | Path, output_zip: str | Path, *, include_raw_data: bool = False) -> Path:
-    """Bundle a .lutify project, its assets, and optionally raw data into a portable zip archive."""
+    """Bundle a .lutify project, its referenced assets, and optionally raw data into a zip archive."""
     proj = Path(project_path)
     out = Path(output_zip)
     manifest = json.loads(proj.read_text(encoding='utf-8'))
-    assets_dir = proj.with_suffix('.lutify.assets')
+    assets_dir = resolve_assets_dir(manifest, proj)
+    referenced = _referenced_assets_in_manifest(manifest)
+
+    updated = json.loads(json.dumps(manifest))
+    updated['assets_root'] = ''
+    updated['assets_root_relative'] = proj.with_suffix('.lutify.assets').name
 
     with zipfile.ZipFile(out, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
         if include_raw_data:
-            updated = json.loads(json.dumps(manifest))
             for entry in updated.get('files', []):
                 raw_p = Path(entry.get('path', ''))
                 if raw_p.is_file():
                     arc_raw = f'raw_data/{raw_p.name}'
                     zf.write(raw_p, arc_raw)
                     entry['relative_path'] = arc_raw
-            zf.writestr(proj.name, json.dumps(updated, indent=2, ensure_ascii=False))
-        else:
-            zf.write(proj, proj.name)
+        zf.writestr(proj.name, json.dumps(updated, indent=2, ensure_ascii=False))
         if assets_dir.is_dir():
-            for asset in assets_dir.rglob('*'):
+            for fname in sorted(referenced):
+                asset = assets_dir / fname
                 if asset.is_file():
-                    zf.write(asset, f'{assets_dir.name}/{asset.relative_to(assets_dir).as_posix()}')
+                    zf.write(asset, f'{proj.with_suffix(".lutify.assets").name}/{fname}')
     return out
 
 
 # ---------------------------------------------------------------------------
-# Dialogs: Relink Missing Files, Crash Recovery, Version History, Notes
+# Dialogs: Relink Missing Files, Version History, Notes
 # ---------------------------------------------------------------------------
 
 class RelinkFilesDialog(QDialog):

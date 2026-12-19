@@ -16,6 +16,7 @@ from qtpy.QtWidgets import (
 )
 
 from ._lut_controls import channel_presentation
+from ._plane_cache import get_cached_2d_plane
 from ._reader import (
     WAVELENGTHS, apply_calibration_override, apply_channel_override,
     extract_image_properties, lutify_metadata,
@@ -47,31 +48,13 @@ def _axis_index(layer, names: tuple[str, ...]) -> int | None:
     return None
 
 
-def extract_2d_plane(layer, t_index: int | None = None, z_index: int | None = None) -> np.ndarray:
-    """Slice a single 2D (or 2D RGB) plane from a layer without loading the full stack."""
-    data = layer.data[0] if layer.multiscale else layer.data
-    spatial = 3 if layer.rgb else 2
-    if data.ndim <= spatial:
-        return np.asarray(data)
-    t_ax = _axis_index(layer, ('t', 'time'))
-    z_ax = _axis_index(layer, ('z', 'depth'))
-    lead = data.ndim - spatial
-    sel = []
-    for ax in range(lead):
-        size = int(data.shape[ax])
-        if ax == t_ax and t_index is not None:
-            idx = max(0, min(int(t_index), size - 1))
-        elif ax == z_ax and z_index is not None:
-            idx = max(0, min(int(z_index), size - 1))
-        else:
-            idx = 0
-        sel.append(idx)
-    sel.extend([slice(None)] * spatial)
-    return np.asarray(data[tuple(sel)])
+def extract_2d_plane(layer, t_index: int | None = None, z_index: int | None = None, *, dims=None, data_revision: int = 0) -> np.ndarray:
+    """Slice a single 2D (or 2D RGB) plane using the shared raw-plane cache."""
+    return get_cached_2d_plane(layer, t_index=t_index, z_index=z_index, dims=dims, data_revision=data_revision)
 
 
 def render_channels_rgb(layers, *, t_index: int | None = None, z_index: int | None = None,
-                        selected_channel_name: str | None = None) -> np.ndarray:
+                        selected_channel_name: str | None = None, dims=None) -> np.ndarray:
     """Composite one or more napari Image layers into an uint8 (H, W, 3) RGB image."""
     active = []
     for layer in layers:
@@ -88,7 +71,7 @@ def render_channels_rgb(layers, *, t_index: int | None = None, z_index: int | No
 
     accum = None
     for layer in active:
-        plane = extract_2d_plane(layer, t_index=t_index, z_index=z_index)
+        plane = extract_2d_plane(layer, t_index=t_index, z_index=z_index, dims=dims)
         if layer.rgb and plane.ndim == 3 and plane.shape[-1] >= 3:
             if np.issubdtype(plane.dtype, np.integer):
                 hi = float(np.iinfo(plane.dtype).max)
@@ -869,19 +852,19 @@ class MagnifierDialog(QDialog):
 
     def update_from_layers(self, y: float, x: float, layers: list,
                            t_index: int | None = None, z_index: int | None = None,
-                           force: bool = False):
+                           force: bool = False, dims=None):
         if (self.pinned and not force) or not layers:
             return
-        self._last_state = (float(y), float(x), list(layers), t_index, z_index)
+        self._last_state = (float(y), float(x), list(layers), t_index, z_index, dims)
         self._rerender_last()
 
     def _rerender_last(self):
         if self._last_state is None:
             return
-        y, x, layers, t_index, z_index = self._last_state
+        y, x, layers, t_index, z_index, dims = self._last_state
         zoom = int(self.zoom_combo.currentData() or 4)
         half = max(8, int(round(110 / zoom)))
-        rgb_full = render_channels_rgb(layers, t_index=t_index, z_index=z_index)
+        rgb_full = render_channels_rgb(layers, t_index=t_index, z_index=z_index, dims=dims)
         h, w = rgb_full.shape[:2]
         iy, ix = int(round(y)), int(round(x))
         if not (0 <= iy < h and 0 <= ix < w):
@@ -919,7 +902,7 @@ class MagnifierDialog(QDialog):
         r_box = self.box_spin.value() // 2
         self.table.setRowCount(len(layers))
         for row, layer in enumerate(layers):
-            plane = extract_2d_plane(layer, t_index=t_index, z_index=z_index)
+            plane = extract_2d_plane(layer, t_index=t_index, z_index=z_index, dims=dims)
             if layer.rgb and plane.ndim == 3:
                 plane = plane[..., :3].mean(axis=-1)
             ph, pw = plane.shape[:2]
@@ -939,7 +922,7 @@ class MagnifierDialog(QDialog):
     def pin_current_region(self) -> PinnedInset | None:
         if self._last_state is None:
             return None
-        y, x, _layers, _t, _z = self._last_state
+        y, x, _layers, _t, _z, _dims = self._last_state
         zoom = int(self.zoom_combo.currentData() or 4)
         half = max(8, int(round(110 / zoom)))
         inset = PinnedInset(

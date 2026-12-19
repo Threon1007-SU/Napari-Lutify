@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import math
 import os
@@ -10,13 +11,15 @@ os.environ['NAPARI_CONFIG'] = ''
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 import zipfile
 
+import dask.array as da
 import numpy as np
 import tifffile
 from napari import Viewer
 from napari.layers._source import layer_source
-from qtpy.QtCore import Qt
+from qtpy.QtCore import QPoint, Qt, QTimer
 from qtpy.QtTest import QTest
 
 from napari_lutify._colocalization import (
@@ -30,11 +33,12 @@ from napari_lutify._export import (
 )
 from napari_lutify._lut_controls import compute_saturation_stats, sample_layer_pixels
 from napari_lutify._measurements import magic_wand_segment
+from napari_lutify._plane_cache import PLANE_CACHE
 from napari_lutify._processing import (
-    drift_correction_op, execute_process_operation, multichannel_registration_op,
-    photobleaching_correction_op,
+    ProcessDialog, cropped_layer_geometry, drift_correction_op, execute_process_operation,
+    multichannel_registration_op, photobleaching_correction_op, slice_crop_lazy,
 )
-from napari_lutify._project import pack_project, save_project
+from napari_lutify._project import pack_project, resolve_assets_dir, save_project
 from napari_lutify._reader import (
     PLUGIN_NAME, apply_calibration_override, apply_channel_override,
     extract_image_properties, get_frame_timestamps, read_microscopy,
@@ -52,8 +56,8 @@ from napari_lutify._timeseries import (
     extract_multi_roi_traces, normalize_trace,
 )
 from napari_lutify._workflow import (
-    HistoryManager, WorkflowDefinition, WorkflowStep,
-    run_workflow_on_file, run_workflow_on_planes,
+    BatchStateStore, ChannelSelectionError, HistoryManager, WorkflowDefinition, WorkflowStep,
+    load_file_series, run_batch_sync, run_workflow_on_file, run_workflow_on_planes,
 )
 
 
@@ -453,7 +457,10 @@ class WorkstationIntegrationTests(unittest.TestCase):
                                  image_shape=(48, 64), scene_key=b._scene_key)
         b.roi_manager.refresh()
         b._plot_roi_time_traces([r1.roi_id])
-        QTest.qWait(60)
+        for _ in range(80):
+            QTest.qWait(25)
+            if b._trace_worker is None and len(b.time_trace_panel.canvas._frames) == 8:
+                break
         self.assertTrue(b.time_trace_panel.isVisible())
         self.assertEqual(len(b.time_trace_panel.canvas._frames), 8)
         self.assertEqual(b.time_trace_panel.canvas._time_unit, 's')
@@ -477,6 +484,10 @@ class WorkstationIntegrationTests(unittest.TestCase):
         b.roi_manager.refresh()
         b.pinned_insets.append(PinnedInset('Zoom 1', (24.0, 24.0), 10, 4))
         b._plot_roi_time_traces([r1.roi_id])
+        for _ in range(80):
+            QTest.qWait(25)
+            if b._trace_worker is None and len(b.time_trace_panel.canvas._frames) == 6:
+                break
         b.time_trace_panel.set_events([ExperimentalEvent('ev1', 'ATP', 1.0, 2.0, '#f59e0b')])
 
         # 1. Publication Figure -> PNG, TIFF, PDF, SVG (vector text check!)
@@ -540,6 +551,596 @@ class WorkstationIntegrationTests(unittest.TestCase):
         self.assertEqual(len(b.time_trace_panel.events), 1)
         self.assertEqual(b.time_trace_panel.events[0].name, 'ATP')
         self.assertEqual(self.viewer.dims.current_step[0], 3)
+
+
+class ReviewAcceptanceTests(unittest.TestCase):
+    """Acceptance tests covering every finding in workstation-v03-review.md (§1.1–§1.4, §2.1–§2.4, §3)."""
+
+    def setUp(self):
+        self._temp = TemporaryDirectory()
+        self.tmp_dir = Path(self._temp.name)
+
+    def tearDown(self):
+        self._temp.cleanup()
+
+    def _make_blob_plane(self, peak: float, bg: float = 5.0, shape=(48, 48)) -> np.ndarray:
+        yy, xx = np.mgrid[:shape[0], :shape[1]]
+        mask = (yy - shape[0] // 2) ** 2 + (xx - shape[1] // 2) ** 2 <= 7 ** 2
+        arr = np.full(shape, bg, dtype=np.uint16)
+        arr[mask] = int(peak)
+        return arr
+
+    # -- §1.1: Strict channel selection, series separation, T/Z axes, all-frame & projection --
+    def test_1_1_batch_strict_channel_series_axes_and_frames(self):
+        # 1) Missing 488 channel (only 405 & 561 with values 7 & 13) -> MUST fail explicitly!
+        missing_path = self.tmp_dir / 'no_488.ome.tif'
+        arr_miss = np.stack([np.full((32, 32), 7, dtype=np.uint16), np.full((32, 32), 13, dtype=np.uint16)])
+        tifffile.imwrite(missing_path, arr_miss, ome=True, photometric='minisblack',
+                         metadata={'axes': 'CYX', 'Channel': {'Name': ['405', '561']}})
+        wf_488 = WorkflowDefinition(
+            name='Need488',
+            steps=[
+                WorkflowStep('select_channel', {'channel': '488', 'selector_mode': 'name'}),
+                WorkflowStep('threshold', {'method': 'Manual', 'lower': 1.0, 'upper': 65535.0}),
+                WorkflowStep('measure', {}),
+            ],
+        )
+        with self.assertRaises(ChannelSelectionError):
+            run_workflow_on_file(missing_path, wf_488)
+
+        # 2) Duplicate 488 channels -> ambiguous -> MUST fail unless index/map given
+        dup_path = self.tmp_dir / 'dup_488.ome.tif'
+        arr_dup = np.stack([self._make_blob_plane(100), self._make_blob_plane(200)])
+        tifffile.imwrite(dup_path, arr_dup, ome=True, photometric='minisblack',
+                         metadata={'axes': 'CYX', 'Channel': {'Name': ['488', '488']}})
+        with self.assertRaises(ChannelSelectionError):
+            run_workflow_on_file(dup_path, wf_488)
+        wf_idx1 = WorkflowDefinition(
+            name='ByIndex',
+            steps=[
+                WorkflowStep('select_channel', {'channel_index': 1, 'selector_mode': 'index'}),
+                WorkflowStep('threshold', {'method': 'Otsu'}),
+                WorkflowStep('measure', {}),
+            ],
+        )
+        res_idx = run_workflow_on_file(dup_path, wf_idx1)
+        self.assertTrue(len(res_idx['measurements']) >= 1)
+        ch_sel = res_idx['measurements'][0]['channel']
+        self.assertGreater(res_idx['measurements'][0][f'{ch_sel} Mean'], 180.0)
+
+        # 3) Swapped channel order [561, 488] -> selects actual 488
+        swap_path = self.tmp_dir / 'swapped.ome.tif'
+        arr_swap = np.stack([self._make_blob_plane(300), self._make_blob_plane(900)])
+        tifffile.imwrite(swap_path, arr_swap, ome=True, photometric='minisblack',
+                         metadata={'axes': 'CYX', 'PhysicalSizeX': 0.2, 'PhysicalSizeY': 0.2,
+                                   'Channel': {'Name': ['561', '488']}})
+        wf_otsu_488 = WorkflowDefinition(
+            name='Otsu488',
+            steps=[
+                WorkflowStep('select_channel', {'channel': '488', 'selector_mode': 'name'}),
+                WorkflowStep('threshold', {'method': 'Otsu'}),
+                WorkflowStep('measure', {}),
+            ],
+        )
+        res_swap = run_workflow_on_file(swap_path, wf_otsu_488)
+        self.assertEqual(res_swap['measurements'][0]['channel'], '488')
+        self.assertGreater(res_swap['measurements'][0]['488 Mean'], 850.0)
+
+        # 4) Dual-series OME-TIFF with same channel name '488' in both series -> never concatenated!
+        dual_path = self.tmp_dir / 'dual_series.ome.tif'
+        with tifffile.TiffWriter(dual_path, ome=True) as tw:
+            tw.write(self._make_blob_plane(250)[None, :, :], photometric='minisblack',
+                     metadata={'axes': 'CYX', 'Channel': {'Name': ['488']}})
+            tw.write(self._make_blob_plane(750)[None, :, :], photometric='minisblack',
+                     metadata={'axes': 'CYX', 'Channel': {'Name': ['488']}})
+        series_list = load_file_series(dual_path)
+        self.assertEqual(len(series_list), 2)
+        self.assertEqual(len(series_list[0][2]), 1)
+        self.assertEqual(len(series_list[1][2]), 1)
+        out_dual = self.tmp_dir / 'out_dual'
+        summary_dual = run_batch_sync([dual_path], wf_otsu_488, out_dual)
+        self.assertEqual(summary_dual['completed'], 2)
+        self.assertEqual(summary_dual['failed'], 0)
+        by_series = {r['series_index']: r['488 Mean'] for r in summary_dual['measurements']}
+        self.assertAlmostEqual(by_series[0], 250.0, delta=5.0)
+        self.assertAlmostEqual(by_series[1], 750.0, delta=5.0)
+
+        # 5) 3-frame TYX (50, 90, 130) -> all frames AND projection AND swapped ZTYX axes
+        tyx_path = self.tmp_dir / 'tyx3.ome.tif'
+        tyx_data = np.stack([self._make_blob_plane(50), self._make_blob_plane(90), self._make_blob_plane(130)])
+        tifffile.imwrite(tyx_path, tyx_data, ome=True, photometric='minisblack',
+                         metadata={'axes': 'TYX', 'PhysicalSizeX': 0.25, 'PhysicalSizeY': 0.25})
+        wf_all = WorkflowDefinition(
+            name='AllFrames',
+            frame_mode='all',
+            steps=[
+                WorkflowStep('threshold', {'method': 'Otsu'}),
+                WorkflowStep('measure', {}),
+            ],
+        )
+        res_all = run_workflow_on_file(tyx_path, wf_all)
+        max_col = next(k for k in res_all['measurements'][0] if k.endswith(' Max'))
+        t_to_max = {r['T']: r[max_col] for r in res_all['measurements']}
+        self.assertEqual(t_to_max, {0: 50.0, 1: 90.0, 2: 130.0})
+        # Implicit channel fallback must be explicitly documented
+        self.assertEqual(res_all['measurements'][0]['channel_source'], 'default_first')
+        # Provenance columns check
+        for col in ('source_id', 'File', 'series', 'series_index', 'channel', 'channel_id',
+                    'channel_source', 'T', 'Z', 'projection', 'unit_area', 'unit_length'):
+            self.assertIn(col, res_all['measurements'][0])
+        self.assertEqual(res_all['measurements'][0]['unit_area'], 'µm²')
+
+        wf_proj = WorkflowDefinition(
+            name='MaxProj',
+            frame_mode='projection',
+            projection_axis='T',
+            projection_mode='max',
+            steps=[
+                WorkflowStep('threshold', {'method': 'Otsu'}),
+                WorkflowStep('measure', {}),
+            ],
+        )
+        res_proj = run_workflow_on_file(tyx_path, wf_proj)
+        self.assertEqual(len(res_proj['measurements']), 1)
+        self.assertAlmostEqual(res_proj['measurements'][0][max_col], 130.0, delta=1.0)
+        self.assertEqual(res_proj['measurements'][0]['projection'], 'T:max')
+
+        # 6) Swapped ZTYX axes (2 Z slices x 3 T frames)
+        ztyx_path = self.tmp_dir / 'ztyx.ome.tif'
+        ztyx_data = np.zeros((2, 3, 48, 48), dtype=np.uint16)
+        for z in range(2):
+            for t in range(3):
+                ztyx_data[z, t] = self._make_blob_plane(100 * (z + 1) + 20 * t)
+        tifffile.imwrite(ztyx_path, ztyx_data, ome=True, photometric='minisblack', metadata={'axes': 'ZTYX'})
+        res_ztyx = run_workflow_on_file(ztyx_path, wf_all)
+        z_max_col = next(k for k in res_ztyx['measurements'][0] if k.endswith(' Max'))
+        tz_map = {(r['Z'], r['T']): r[z_max_col] for r in res_ztyx['measurements']}
+        self.assertEqual(len(tz_map), 6)
+        self.assertAlmostEqual(tz_map[(1, 2)], 240.0, delta=1.0)
+
+    # -- §1.2: SQLite ACID checkpoint resume equivalence, zero-object, dup filenames, param invalidation --
+    def test_1_2_batch_sqlite_resume_equivalence_and_edge_cases(self):
+        dir_a = self.tmp_dir / 'cond_a'
+        dir_b = self.tmp_dir / 'cond_b'
+        dir_a.mkdir()
+        dir_b.mkdir()
+        # Same filename in two subdirectories + a zero-object blank file!
+        file_a = dir_a / 'sample.ome.tif'
+        file_b = dir_b / 'sample.ome.tif'
+        file_zero = self.tmp_dir / 'blank.ome.tif'
+        tifffile.imwrite(file_a, self._make_blob_plane(400), ome=True, photometric='minisblack', metadata={'axes': 'YX'})
+        tifffile.imwrite(file_b, self._make_blob_plane(700), ome=True, photometric='minisblack', metadata={'axes': 'YX'})
+        tifffile.imwrite(file_zero, np.full((48, 48), 5, dtype=np.uint16), ome=True, photometric='minisblack', metadata={'axes': 'YX'})
+
+        wf = WorkflowDefinition(
+            name='ResumeWF',
+            frame_mode='all',
+            steps=[
+                WorkflowStep('threshold', {'method': 'Manual', 'lower': 100.0, 'upper': 65535.0}),
+                WorkflowStep('measure', {}),
+            ],
+        )
+
+        # Single full run A + B + blank
+        out_single = self.tmp_dir / 'out_single'
+        single = run_batch_sync([file_a, file_b, file_zero], wf, out_single)
+        self.assertEqual(single['completed'], 3)
+        self.assertEqual(single['rows'], 2)  # blank has 0 objects
+
+        # Two-step resumed run: first only A, then resume A + B + blank
+        out_resume = self.tmp_dir / 'out_resume'
+        run1 = run_batch_sync([file_a], wf, out_resume)
+        self.assertEqual(run1['completed'], 1)
+        run2 = run_batch_sync([file_a, file_b, file_zero], wf, out_resume)
+        self.assertEqual(run2['completed'], 3)
+        self.assertEqual(run2['skipped'], 1)  # A reused from SQLite commit!
+
+        # Verify CSV rows, unique keys, numeric values, and params log match single run 100%!
+        with (out_single / 'batch_results.csv').open(encoding='utf-8-sig', newline='') as f1, \
+                (out_resume / 'batch_results.csv').open(encoding='utf-8-sig', newline='') as f2:
+            rows_single = list(csv.DictReader(f1))
+            rows_resume = list(csv.DictReader(f2))
+        self.assertEqual(len(rows_single), len(rows_resume))
+        mean_col = next(k for k in rows_single[0] if k.endswith(' Mean'))
+        key_fn = lambda r: (r['source_id'], r['series_index'], r['T'], r['Z'], r['ID'])
+        map_s = {key_fn(r): r for r in rows_single}
+        map_r = {key_fn(r): r for r in rows_resume}
+        self.assertEqual(set(map_s.keys()), set(map_r.keys()))
+        self.assertEqual(len(map_s), 2)  # Both same-named files from dir_a & dir_b preserved!
+        for k in map_s:
+            self.assertAlmostEqual(float(map_s[k][mean_col]), float(map_r[k][mean_col]), places=4)
+        params_s = json.loads((out_single / 'batch_params_log.json').read_text(encoding='utf-8'))
+        params_r = json.loads((out_resume / 'batch_params_log.json').read_text(encoding='utf-8'))
+        self.assertEqual(set(params_s.keys()), set(params_r.keys()))
+        self.assertEqual(len(params_r), 3)
+
+        # Safe cancellation mid-batch -> resume finishes cleanly
+        out_cancel = self.tmp_dir / 'out_cancel'
+        partial = run_batch_sync([file_a, file_b], wf, out_cancel, stop_after=1)
+        self.assertTrue(partial['cancelled'])
+        self.assertEqual(partial['completed'], 1)
+        resumed = run_batch_sync([file_a, file_b], wf, out_cancel)
+        self.assertFalse(resumed['cancelled'])
+        self.assertEqual(resumed['completed'], 2)
+        self.assertEqual(resumed['rows'], 2)
+
+        # Parameter change invalidates cached task key and re-runs!
+        wf_higher = WorkflowDefinition(
+            name='ResumeWF',
+            frame_mode='all',
+            steps=[
+                WorkflowStep('threshold', {'method': 'Manual', 'lower': 500.0, 'upper': 65535.0}),
+                WorkflowStep('measure', {}),
+            ],
+        )
+        rerun = run_batch_sync([file_a, file_b], wf_higher, out_resume)
+        self.assertEqual(rerun['skipped'], 0)
+        self.assertEqual(rerun['rows'], 1)  # Only file_b (peak 700) survives threshold > 500!
+
+    # -- §2.3 & §2.4: Lazy Dask crop + Streaming OME-TIFF & video cancel cleanup --
+    def test_2_3_and_2_4_lazy_crop_and_streaming_exports(self):
+        # 1) Lazy Dask crop must NOT compute untouched spatial chunks
+        touched = set()
+
+        def _track(block, block_info=None):
+            if block_info is not None:
+                touched.add(block_info[0]['chunk-location'])
+            return block
+
+        base = da.ones((2, 64, 64), chunks=(1, 32, 32), dtype=np.uint16).map_blocks(_track, dtype=np.uint16)
+        cropped = slice_crop_lazy(base, (0, 20, 0, 20))
+        self.assertEqual(cropped.shape, (2, 20, 20))
+        # Only chunk col=0, row=0 across T=0..1 should ever have been evaluated!
+        self.assertTrue(touched.issubset({(0, 0, 0), (1, 0, 0)}))
+        self.assertNotIn((0, 1, 1), touched)
+
+        # 2) Streaming OME-TIFF from lazy Dask layers preserves TZCYX axes & values
+        class _DummyLayer:
+            def __init__(self, data, name):
+                self.data = data
+                self.multiscale = False
+                self.name = name
+                self.metadata = {'napari_lutify_name': name}
+                self.axis_labels = ('T', 'Z', 'Y', 'X')
+                self.scale = (0.5, 1.0, 0.2, 0.25)
+                self.units = ('second', 'micrometer', 'micrometer', 'micrometer')
+                self.colormap = type('CM', (), {'name': 'green'})()
+                self.rgb = False
+
+        c0 = np.arange(2 * 3 * 16 * 20, dtype=np.uint16).reshape(2, 3, 16, 20)
+        c1 = c0 + 1000
+        l0 = _DummyLayer(da.from_array(c0, chunks=(1, 1, 16, 20)), '488')
+        l1 = _DummyLayer(da.from_array(c1, chunks=(1, 1, 16, 20)), '561')
+        ome_path = self.tmp_dir / 'streamed.ome.tif'
+        ok = export_ome_tiff(ome_path, [l0, l1])
+        self.assertTrue(ok)
+        with tifffile.TiffFile(ome_path) as tf:
+            self.assertEqual(tf.series[0].axes, 'TZCYX')
+            read_back = tf.asarray()
+            self.assertEqual(read_back.shape, (2, 3, 2, 16, 20))
+            np.testing.assert_array_equal(read_back[:, :, 0], c0)
+            np.testing.assert_array_equal(read_back[:, :, 1], c1)
+
+        # Cancelled OME-TIFF leaves zero temp files behind
+        ome_cancel = self.tmp_dir / 'cancelled.ome.tif'
+        ok_c = export_ome_tiff(ome_cancel, [l0, l1], progress_cb=lambda i, _n: i < 1)
+        self.assertFalse(ok_c)
+        self.assertFalse(ome_cancel.exists())
+        self.assertEqual(list(self.tmp_dir.glob('*.tmp')), [])
+
+    # -- §1.3, §1.4, §2.1, §2.2, §3 GUI Integration Acceptance Tests --
+    def test_1_3_project_immutable_snapshots_reload_dedup_and_partial_recovery(self):
+        img_path = self.tmp_dir / 'cells.ome.tif'
+        tifffile.imwrite(img_path, self._make_blob_plane(500)[None, :, :], ome=True,
+                         photometric='minisblack', metadata={'axes': 'CYX', 'Channel': {'Name': ['488']}})
+        proj_path = self.tmp_dir / 'study.lutify'
+
+        # Session 1: Create V1 (Labels=1, child_image=10, 1 ROI) -> save -> update to V2 (Labels=4, child_image=40) -> save
+        v1 = Viewer(show_welcome_screen=False)
+        try:
+            _, b1 = v1.window.add_plugin_dock_widget(PLUGIN_NAME)
+            QTest.qWait(150)
+            b1.open_paths([str(img_path)])
+            QTest.qWait(120)
+            lbl = v1.add_labels(np.ones((48, 48), dtype=np.uint8), name='CellMask')
+            src = b1._scene.images[0]
+            child = b1._add_processed_child_layer(src, np.full((48, 48), 10, dtype=np.uint16), '488 - Proc', {'op_key': 'gaussian'})
+            b1.roi_model.add_roi(name='R1', points=np.array([[10, 10], [10, 25], [25, 25], [25, 10]], float),
+                                 image_shape=(48, 48), scene_key=b1._scene_key)
+            QTest.qWait(80)
+            save_project(proj_path, b1, notes='V1')
+            assets_dir = proj_path.with_suffix('.lutify.assets')
+            v1_assets = set(p.name for p in assets_dir.glob('*.npz'))
+
+            # Save V1b with unchanged data -> must reuse identical content-addressed assets (0 new files)
+            save_project(proj_path, b1, notes='V1b', create_version_snapshot=False)
+            self.assertEqual(set(p.name for p in assets_dir.glob('*.npz')), v1_assets)
+
+            # Mutate Labels -> 4 and child -> 40, save V2
+            lbl.data = np.full((48, 48), 4, dtype=np.uint8)
+            child.data = np.full((48, 48), 40, dtype=np.uint16)
+            QTest.qWait(50)
+            save_project(proj_path, b1, notes='V2')
+            snaps = sorted(proj_path.with_suffix('.lutify.history').glob('*.lutify'))
+            self.assertGreaterEqual(len(snaps), 2)
+            snap_v1 = snaps[0]
+
+            # Simulate mid-save failure during V3 -> V2 manifest must remain intact!
+            lbl.data = np.full((48, 48), 9, dtype=np.uint8)
+            with patch('napari_lutify._project._atomic_write_text', side_effect=OSError('disk full')):
+                with self.assertRaises(OSError):
+                    save_project(proj_path, b1, notes='V3_fail')
+            self.assertEqual(json.loads(proj_path.read_text(encoding='utf-8'))['notes'], 'V2')
+        finally:
+            v1.close()
+            QTest.qWait(60)
+
+        # Fresh Viewer 2: Load V1 snapshot -> verify Labels==1 & child==10; then load V2 -> Labels==4 & child==40
+        v2 = Viewer(show_welcome_screen=False)
+        try:
+            _, b2 = v2.window.add_plugin_dock_widget(PLUGIN_NAME)
+            QTest.qWait(150)
+            b2.load_project(snap_v1, silent=True)
+            QTest.qWait(150)
+            self.assertFalse(b2._partial_recovery)
+            lbl_v1 = next(l for l in b2._scene.annotations if l.name == 'CellMask')
+            ch_v1 = next(l for l in b2._scene.annotations if l.name == '488 - Proc')
+            self.assertTrue(np.all(np.asarray(lbl_v1.data) == 1))
+            self.assertTrue(np.all(np.asarray(ch_v1.data) == 10))
+            self.assertEqual(len(b2.roi_model.rois), 1)
+
+            # Load V2 main manifest -> verify Labels==4 & child==40 AND ROI count still == 1 (no duplicates!)
+            b2.load_project(proj_path, silent=True)
+            QTest.qWait(150)
+            lbl_v2 = next(l for l in b2._scene.annotations if l.name == 'CellMask')
+            ch_v2 = next(l for l in b2._scene.annotations if l.name == '488 - Proc')
+            self.assertTrue(np.all(np.asarray(lbl_v2.data) == 4))
+            self.assertTrue(np.all(np.asarray(ch_v2.data) == 40))
+            self.assertEqual(len(b2.roi_model.rois), 1)
+
+            # Reload V2 a second time -> still exactly 1 ROI and 2 annotations!
+            b2.load_project(proj_path, silent=True)
+            QTest.qWait(120)
+            self.assertEqual(len(b2.roi_model.rois), 1)
+            self.assertEqual(len(b2._scene.annotations), 2)
+
+            # Delete one asset referenced by V2 -> partial recovery explicitly reported!
+            manifest_v2 = json.loads(proj_path.read_text(encoding='utf-8'))
+            missing_asset = manifest_v2['files'][0]['scenes']['0']['annotations'][0]['asset']
+            (resolve_assets_dir(manifest_v2, proj_path) / missing_asset).unlink()
+            b2.load_project(proj_path, silent=True)
+            QTest.qWait(120)
+            self.assertTrue(b2._partial_recovery)
+            self.assertTrue(any(missing_asset in m for m in b2._last_load_missing_assets))
+        finally:
+            v2.close()
+            QTest.qWait(60)
+
+    def test_1_4_raw_channel_protection_crop_world_coords_and_ptzyx_axis(self):
+        v = Viewer(show_welcome_screen=False)
+        try:
+            _, b = v.window.add_plugin_dock_widget(PLUGIN_NAME)
+            QTest.qWait(150)
+
+            # Anisotropic ZYX stack (scale = (1.5, 0.5, 0.25) µm) with bright landmark at (z=1, y=30, x=40)
+            zyx = np.zeros((3, 64, 80), dtype=np.uint16)
+            zyx[1, 30, 40] = 5000
+            with layer_source(path=str(self.tmp_dir / 'aniso.tif')):
+                src = v.add_image(
+                    zyx, name='488',
+                    scale=(1.5, 0.5, 0.25),
+                    translate=(2.0, 10.0, 5.0),
+                    units=('micrometer', 'micrometer', 'micrometer'),
+                    axis_labels=('Z', 'Y', 'X'),
+                )
+            QTest.qWait(140)
+            orig_world = np.asarray(src.data_to_world((1, 30, 40)), dtype=float)
+
+            # Crop to non-zero origin (y: 12..46, x: 18..62)
+            b._handle_crop((12, 46, 18, 62), is_batch=False)
+            QTest.qWait(100)
+            cropped = next(l for l in b._scene.annotations if 'Cropped' in l.name)
+            # Find the landmark pixel in cropped layer and compare world coordinates
+            cz, cy, cx = np.unravel_index(int(np.argmax(cropped.data)), cropped.data.shape)
+            crop_world = np.asarray(cropped.data_to_world((cz, cy, cx)), dtype=float)
+            np.testing.assert_allclose(crop_world, orig_world, atol=1e-6)
+
+            # ProcessDialog on ZYX drift_correction (no T axis) -> requires explicit axis choice!
+            dlg_drift = ProcessDialog('drift_correction', [src], parent=b)
+            self.assertFalse(dlg_drift.apply_btn.isEnabled())
+            dlg_drift.axis_combo.setCurrentIndex(1)  # user explicitly chooses axis 0 (Z)
+            self.assertTrue(dlg_drift.apply_btn.isEnabled())
+            dlg_drift.close()
+
+            # ProcessDialog Current Frame on raw channel -> Create New Layer is forced ON & locked
+            dlg_gauss = ProcessDialog('gaussian', [src], current_z=1, parent=b)
+            dlg_gauss.scope_frame.setChecked(True)
+            self.assertTrue(dlg_gauss.create_new_cb.isChecked())
+            self.assertFalse(dlg_gauss.create_new_cb.isEnabled())
+            dlg_gauss.close()
+
+            # Drift correction along explicit T axis (axis=1) in PTZYX stack!
+            from scipy.ndimage import shift as nd_shift
+            yy, xx = np.mgrid[:48, :48]
+            blob = (800 * np.exp(-((yy - 24) ** 2 + (xx - 24) ** 2) / 25.0)).astype(np.float32)
+            ptzyx = np.zeros((2, 3, 2, 48, 48), dtype=np.float32)
+            for p in range(2):
+                for z in range(2):
+                    ptzyx[p, 0, z] = blob * (p + 1)
+                    ptzyx[p, 1, z] = nd_shift(blob * (p + 1), (2.0, -3.0), order=1)
+                    ptzyx[p, 2, z] = nd_shift(blob * (p + 1), (-1.5, 2.5), order=1)
+            corr, shifts = drift_correction_op(ptzyx, ref_frame=0, upsample_factor=10, axis=1)
+            self.assertEqual(corr.shape, ptzyx.shape)
+            np.testing.assert_allclose(shifts[1], (-2.0, 3.0), atol=0.35)
+            np.testing.assert_allclose(shifts[2], (1.5, -2.5), atol=0.35)
+            # Raw array unchanged!
+            self.assertGreater(np.max(np.abs(ptzyx[0, 1, 0] - ptzyx[0, 0, 0])), 50.0)
+        finally:
+            v.close()
+            QTest.qWait(60)
+
+    def test_2_1_and_2_2_histogram_coalescing_cdf_cache_and_zero_dask_hover(self):
+        v = Viewer(show_welcome_screen=False)
+        try:
+            _, b = v.window.add_plugin_dock_widget(PLUGIN_NAME)
+            QTest.qWait(150)
+
+            # 1) Histogram coalescing + uint16 65536-bin CDF reuse
+            # Use 20 x 350 x 350 (>2M elements) so Stack samples ~16/20 while Stack (Exact) computes 20/20
+            stack = np.random.default_rng(3).integers(50, 4000, size=(20, 350, 350), dtype=np.uint16)
+            with layer_source(path=str(self.tmp_dir / 'hist.tif')):
+                layer = v.add_image(stack, name='488', axis_labels=('T', 'Y', 'X'))
+            QTest.qWait(160)
+            card = b.channel_controls.cards[layer]
+            base_calls = card.plot.compute_calls
+
+            # Drag contrast limits 10 times + percentile -> MUST trigger 0 histogram pixel rescans!
+            for lo, hi in [(100, 3000), (200, 2800), (400, 2500), (500, 2200), (600, 2000)]:
+                layer.contrast_limits = (lo, hi)
+                QTest.qWait(15)
+            card.apply_percentile(2.0, 98.0)
+            QTest.qWait(60)
+            self.assertEqual(card.plot.compute_calls, base_calls)
+
+            # Step 6 frames -> compute_calls increases by at most 1 per frame (not 2x!)
+            before_step = card.plot.compute_calls
+            for t in range(1, 7):
+                v.dims.set_current_step(0, t)
+                QTest.qWait(65)
+            self.assertLessEqual(card.plot.compute_calls - before_step, 6)
+
+            # Stack vs Stack (Exact) scope sampling flag
+            card.scope_combo.setCurrentIndex(1)  # Stack (~16/20)
+            QTest.qWait(80)
+            self.assertIsNotNone(card.plot._distribution)
+            self.assertEqual(card.plot._distribution.total_planes, 20)
+            self.assertEqual(card.plot._distribution.sampled_planes, 16)
+            card.scope_combo.setCurrentIndex(2)  # Stack (Exact)
+            QTest.qWait(80)
+            self.assertEqual(card.plot._distribution.sampled_planes, 20)
+            self.assertEqual(card.plot._distribution.total_planes, 20)
+
+            # 2) Zero new Dask tasks across 100 mouse hovers on two 512x512 Dask channels!
+            PLANE_CACHE.clear()
+            reads = {'count': 0}
+
+            def _count_block(block):
+                reads['count'] += 1
+                return block
+
+            d1 = da.from_array(np.full((2, 512, 512), 321, dtype=np.uint16), chunks=(1, 512, 512)).map_blocks(_count_block, dtype=np.uint16)
+            d2 = da.from_array(np.full((2, 512, 512), 654, dtype=np.uint16), chunks=(1, 512, 512)).map_blocks(_count_block, dtype=np.uint16)
+            with layer_source(path=str(self.tmp_dir / 'dask_hover.tif')):
+                l1 = v.add_image(d1, name='488', axis_labels=('T', 'Y', 'X'))
+                l2 = v.add_image(d2, name='561', axis_labels=('T', 'Y', 'X'))
+            QTest.qWait(180)
+            # Warm up current frame once
+            b._on_canvas_hover(None, np.array([100.0, 120.0]), np.array([100.0, 120.0]))
+            reads['count'] = 0
+
+            # Hover 100 times on the same frame -> MUST trigger ZERO new Dask tasks!
+            for i in range(100):
+                pt = np.array([float(50 + i), float(80 + i)])
+                b._on_canvas_hover(None, pt, pt)
+            self.assertEqual(reads['count'], 0)
+            self.assertIn('488: 321', b._status_readout.text())
+            self.assertIn('561: 654', b._status_readout.text())
+        finally:
+            v.close()
+            QTest.qWait(60)
+
+    def test_3_responsive_toolbar_spec_widths_reflow_and_interactions(self):
+        v = Viewer(show_welcome_screen=False)
+        v.window._qt_window.resize(1280, 860)
+        try:
+            dock, b = v.window.add_plugin_dock_widget(PLUGIN_NAME)
+            QTest.qWait(160)
+            with layer_source(path=str(self.tmp_dir / 'tb.tif')):
+                v.add_image(np.zeros((32, 32), dtype=np.uint16), name='488')
+            QTest.qWait(140)
+            ov = b._measurements
+
+            # Exact 12-tool order
+            expected_order = [
+                ov.select_button,
+                ov.tool_buttons['line'], ov.tool_buttons['lasso'], ov.tool_buttons['rectangle'],
+                ov.tool_buttons['ellipse'], ov.tool_buttons['wand'], ov.tool_buttons['crop'],
+                ov.tool_buttons['angle'], ov.tool_buttons['counter'], ov.tool_buttons['text'],
+                ov.tool_buttons['brush'], ov.tool_buttons['eyedropper'],
+            ]
+            self.assertEqual(ov._ordered_tool_buttons, expected_order)
+            self.assertIs(b.measurement_tools.layout().itemAt(0).widget(), ov.select_button)
+
+            # Gear button in top bar with native QIcon (no text glyph)
+            self.assertEqual(ov.options.text(), '')
+            self.assertEqual(ov.options.size().width(), 32)
+            self.assertEqual(ov.options.size().height(), 32)
+            self.assertFalse(ov.options.icon().isNull())
+
+            # Angle hides corner badge; all other 11 tools have 14x14 corner badge
+            self.assertIsNone(ov.tool_buttons['angle'].corner_button)
+            for btn in expected_order:
+                if btn is not ov.tool_buttons['angle']:
+                    self.assertIsNotNone(btn.corner_button)
+                    self.assertEqual(btn.corner_button.size().width(), 14)
+                    self.assertEqual(btn.corner_button.size().height(), 14)
+                    self.assertFalse(btn.corner_button.icon().isNull())
+
+            # Responsive widths check: 382, 310, 280, 236, 210
+            qt_win = v.window._qt_window
+            for width, exp_cols, exp_compact in (
+                (382, 6, False),
+                (310, 6, False),
+                (280, 6, True),
+                (236, 4, True),
+                (210, 4, True),
+            ):
+                qt_win.resizeDocks([dock], [width], Qt.Orientation.Horizontal)
+                QTest.qWait(60)
+                self.assertAlmostEqual(b.width(), width, delta=8, msg=f'dock width={width}')
+                self.assertEqual(ov._toolbar_columns, exp_cols, f'width={width}')
+                self.assertEqual(b.appearance_icon_button.isVisible(), exp_compact, f'width={width}')
+                self.assertEqual(b.appearance.isVisible(), not exp_compact, f'width={width}')
+                self.assertEqual(b.appearance_icon_button.accessibleName(), 'Appearance')
+                self.assertIs(b.measurement_tools.layout().itemAt(0).widget(), ov.select_button)
+                # No horizontal overflow: rightmost button stays inside panel content rect
+                for btn in expected_order:
+                    right_edge = btn.mapTo(b, QPoint(btn.width(), 0)).x()
+                    self.assertLessEqual(right_edge, b.width(), f'overflow at width={width}')
+
+            # Select independent + drawing tools mutually exclusive
+            qt_win.resizeDocks([dock], [382], Qt.Orientation.Horizontal)
+            QTest.qWait(60)
+            QTest.mouseClick(ov.select_button, Qt.MouseButton.LeftButton)
+            QTest.mouseClick(ov.tool_buttons['line'], Qt.MouseButton.LeftButton)
+            self.assertTrue(ov.select_button.isChecked())
+            self.assertTrue(ov.tool_buttons['line'].isChecked())
+            QTest.mouseClick(ov.tool_buttons['lasso'], Qt.MouseButton.LeftButton)
+            self.assertTrue(ov.select_button.isChecked())
+            self.assertFalse(ov.tool_buttons['line'].isChecked())
+            self.assertTrue(ov.tool_buttons['lasso'].isChecked())
+
+            # Long-press (350ms) opens popup menu and mouse release does NOT toggle main button!
+            line = ov.tool_buttons['line']
+            self.assertFalse(line.isChecked())
+            seen = []
+            QTimer.singleShot(420, lambda: (seen.append(line.menu().isVisible()), line.menu().close()))
+            QTest.mousePress(line, Qt.MouseButton.LeftButton)
+            QTest.qWait(480)
+            QTest.mouseRelease(line, Qt.MouseButton.LeftButton)
+            QTest.qWait(30)
+            self.assertEqual(seen, [True])
+            self.assertFalse(line.isChecked())
+
+            # Down arrow key opens subtool menu
+            line.setFocus()
+            QTest.keyClick(line, Qt.Key.Key_Down)
+            QTest.qWait(40)
+            self.assertTrue(line.menu().isVisible())
+            line.menu().close()
+        finally:
+            v.close()
+            QTest.qWait(60)
 
 
 if __name__ == '__main__':

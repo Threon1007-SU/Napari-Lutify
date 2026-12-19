@@ -5,12 +5,13 @@ from __future__ import annotations
 from datetime import datetime
 import math
 
+import dask.array as da
 import numpy as np
 from qtpy.QtCore import Qt, QTimer, Signal
 from qtpy.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout,
-    QHBoxLayout, QHeaderView, QLabel, QMessageBox, QPushButton, QRadioButton,
-    QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QHBoxLayout, QHeaderView, QLabel, QPushButton, QRadioButton, QSpinBox,
+    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 from scipy.ndimage import gaussian_filter, median_filter, rotate as nd_rotate, shift as nd_shift, zoom as nd_zoom
 from scipy.optimize import curve_fit
@@ -21,6 +22,80 @@ from skimage.restoration import richardson_lucy, rolling_ball
 
 from ._display_tools import _layer_pixel_size_um, extract_2d_plane
 from ._lut_controls import channel_presentation
+
+
+# ---------------------------------------------------------------------------
+# Coordinate & Axis Helpers (Review 1.4)
+# ---------------------------------------------------------------------------
+
+def resolve_time_axis(axis_labels, ndim: int) -> int | None:
+    """Return index of explicit T/time axis among leading non-spatial axes, or None."""
+    lead = max(0, int(ndim) - 2)
+    for idx in range(min(lead, len(axis_labels))):
+        if str(axis_labels[idx]).strip().casefold() in ('t', 'time'):
+            return idx
+    return None
+
+
+def cropped_layer_geometry(source_layer, crop_bounds_yx: tuple[int, int, int, int]) -> dict:
+    """Compute exact napari transform metadata so cropped child pixels align identically in world space."""
+    y0, _y1, x0, _x1 = crop_bounds_yx
+    ndim = source_layer.ndim
+    offset_data = np.zeros(ndim, dtype=float)
+    offset_data[-2] = float(y0)
+    offset_data[-1] = float(x0)
+
+    # Map the crop origin through the source layer's full data->world transform so
+    # anisotropic scales, existing non-zero translates, and custom affines stay exact.
+    new_world_origin = np.asarray(source_layer.data_to_world(offset_data), dtype=float)
+    base_world_origin = np.asarray(source_layer.data_to_world(np.zeros(ndim, dtype=float)), dtype=float)
+    delta_world = new_world_origin - base_world_origin
+    new_translate = np.asarray(source_layer.translate, dtype=float) + delta_world
+
+    return {
+        'scale': tuple(float(v) for v in source_layer.scale),
+        'translate': tuple(float(v) for v in new_translate),
+        'units': tuple(source_layer.units),
+        'axis_labels': tuple(source_layer.axis_labels),
+        'rotate': np.asarray(source_layer.rotate, dtype=float).copy(),
+        'shear': tuple(float(v) for v in source_layer.shear),
+        'affine': source_layer.affine.affine_matrix.copy(),
+    }
+
+
+def slice_crop_lazy(data, crop_bounds_yx: tuple[int, int, int, int]):
+    """Slice-first cropping: slices lazy Dask arrays before computation to avoid full-stack materialization."""
+    y0, y1, x0, x1 = crop_bounds_yx
+    h, w = int(data.shape[-2]), int(data.shape[-1])
+    y0, y1 = max(0, min(int(y0), h)), max(0, min(int(y1), h))
+    x0, x1 = max(0, min(int(x0), w)), max(0, min(int(x1), w))
+    if y1 <= y0 or x1 <= x0:
+        raise ValueError('Invalid crop region.')
+    sliced = data[..., y0:y1, x0:x1]
+    if isinstance(sliced, da.Array):
+        return sliced
+    return np.asarray(sliced).copy()
+
+
+def derived_layer_geometry(source_layer, result_ndim: int, *, crop_bounds_yx=None, collapsed_axis: int | None = None) -> dict:
+    """Propagate axis names, scale, translate, units, and affine safely to any derived child layer."""
+    if crop_bounds_yx is not None and result_ndim == source_layer.ndim:
+        return cropped_layer_geometry(source_layer, crop_bounds_yx)
+
+    ndim = source_layer.ndim
+    if collapsed_axis is not None and 0 <= collapsed_axis < ndim and result_ndim == ndim - 1:
+        keep = [i for i in range(ndim) if i != collapsed_axis]
+    elif result_ndim <= ndim:
+        keep = list(range(ndim - result_ndim, ndim))
+    else:
+        keep = list(range(ndim))
+
+    return {
+        'scale': tuple(float(source_layer.scale[i]) for i in keep),
+        'translate': tuple(float(source_layer.translate[i]) for i in keep),
+        'units': tuple(source_layer.units[i] for i in keep),
+        'axis_labels': tuple(source_layer.axis_labels[i] for i in keep),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -56,7 +131,6 @@ def rolling_ball_background(arr: np.ndarray, radius_px: float = 25.0, light_back
         f = p.astype(np.float64)
         if light_background:
             f = f.max() - f
-        # For large radii (>30px), compute background on downsampled image for speed & smoothness
         if radius > 30.0 and min(f.shape) > 64:
             factor = max(2, int(round(radius / 15.0)))
             small = nd_zoom(f, 1.0 / factor, order=1)
@@ -151,6 +225,8 @@ def intensity_projection_op(arr: np.ndarray, axis: int = 0, mode: str = 'max') -
     data = np.asarray(arr)
     if data.ndim <= 2:
         return data.copy()
+    if not 0 <= axis < data.ndim - 2:
+        raise ValueError(f'Projection axis {axis} must be a non-spatial axis (< {data.ndim - 2}).')
     m = mode.lower()
     if m == 'max':
         return np.nanmax(data, axis=axis)
@@ -168,31 +244,24 @@ def intensity_projection_op(arr: np.ndarray, axis: int = 0, mode: str = 'max') -
 
 
 def transform_image_op(
-    arr: np.ndarray,
+    arr,
     *,
     mode: str = 'rotate',
     angle_deg: float = 0.0,
     scale_factor: float = 1.0,
     crop_bounds: tuple[int, int, int, int] | None = None,
-) -> np.ndarray:
+):
+    if mode == 'crop' and crop_bounds is not None:
+        return slice_crop_lazy(arr, crop_bounds)
     data = np.asarray(arr)
     dtype = data.dtype
     if mode == 'flip_h':
         return np.flip(data, axis=-1).copy()
     if mode == 'flip_v':
         return np.flip(data, axis=-2).copy()
-    if mode == 'crop' and crop_bounds is not None:
-        y0, y1, x0, x1 = crop_bounds
-        h, w = data.shape[-2], data.shape[-1]
-        y0, y1 = max(0, min(y0, h)), max(0, min(y1, h))
-        x0, x1 = max(0, min(x0, w)), max(0, min(x1, w))
-        if y1 <= y0 or x1 <= x0:
-            raise ValueError('Invalid crop region.')
-        return data[..., y0:y1, x0:x1].copy()
     if mode == 'scale':
         sf = max(0.05, float(scale_factor))
         return _apply_per_plane(data, lambda p: _preserve_dtype(nd_zoom(p.astype(np.float64), sf, order=1), dtype))
-    # Rotate
     return _apply_per_plane(
         data, lambda p: _preserve_dtype(nd_rotate(p.astype(np.float64), float(angle_deg), reshape=False, order=1), dtype)
     )
@@ -218,22 +287,32 @@ def image_math_op(arr_a: np.ndarray, op: str, arr_b: np.ndarray | None = None, c
     raise ValueError(f'Unsupported math op: {op}')
 
 
-def drift_correction_op(arr: np.ndarray, ref_frame: int = 0, upsample_factor: int = 10) -> tuple[np.ndarray, np.ndarray]:
-    """Subpixel 2D drift correction along axis 0 via phase cross-correlation."""
+def drift_correction_op(
+    arr: np.ndarray,
+    ref_frame: int = 0,
+    upsample_factor: int = 10,
+    *,
+    axis: int = 0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Subpixel 2D drift correction along an explicit non-spatial axis (e.g. T in PTZYX)."""
     data = np.asarray(arr)
     if data.ndim < 3:
         return data.copy(), np.zeros((1, 2), dtype=float)
-    n = data.shape[0]
-    ref_idx = max(0, min(int(ref_frame), n - 1))
-    ref = data[ref_idx].astype(np.float64)
-    if ref.ndim > 2:
-        ref_2d = ref.mean(axis=tuple(range(ref.ndim - 2)))
-    else:
-        ref_2d = ref
-    out = np.empty_like(data)
-    shifts = np.zeros((n, 2), dtype=float)
-    for t in range(n):
-        frame = data[t]
+    lead = data.ndim - 2
+    if not 0 <= axis < lead:
+        raise ValueError(f'Drift correction axis {axis} must be one of the leading stack axes (0..{lead - 1}).')
+
+    # Move target time axis to position 0, operate per remaining outer index (e.g. per P position), then restore
+    moved = np.moveaxis(data, axis, 0)
+    n_t = moved.shape[0]
+    ref_idx = max(0, min(int(ref_frame), n_t - 1))
+    out_moved = np.empty_like(moved)
+    shifts = np.zeros((n_t, 2), dtype=float)
+
+    ref_vol = moved[ref_idx].astype(np.float64)
+    ref_2d = ref_vol.mean(axis=tuple(range(ref_vol.ndim - 2))) if ref_vol.ndim > 2 else ref_vol
+    for t in range(n_t):
+        frame = moved[t]
         mov_2d = frame.mean(axis=tuple(range(frame.ndim - 2))) if frame.ndim > 2 else frame
         shift_yx, _, _ = phase_cross_correlation(
             ref_2d, mov_2d.astype(np.float64), upsample_factor=upsample_factor, normalization=None,
@@ -241,16 +320,16 @@ def drift_correction_op(arr: np.ndarray, ref_frame: int = 0, upsample_factor: in
         shifts[t] = shift_yx
         if frame.ndim == 2:
             shifted = nd_shift(frame.astype(np.float64), shift=shift_yx, order=1, mode='nearest')
-            out[t] = _preserve_dtype(shifted, data.dtype)
+            out_moved[t] = _preserve_dtype(shifted, data.dtype)
         else:
-            out[t] = _apply_per_plane(frame, lambda p, s=shift_yx: _preserve_dtype(
+            out_moved[t] = _apply_per_plane(frame, lambda p, s=shift_yx: _preserve_dtype(
                 nd_shift(p.astype(np.float64), shift=s, order=1, mode='nearest'), data.dtype
             ))
-    return out, shifts
+    return np.moveaxis(out_moved, 0, axis), shifts
 
 
 def multichannel_registration_op(moving: np.ndarray, reference: np.ndarray, upsample_factor: int = 10) -> tuple[np.ndarray, np.ndarray]:
-    """Spatially align moving channel to reference channel via phase cross-correlation."""
+    """Spatially align moving channel to reference channel via cross-correlation."""
     mov = np.asarray(moving)
     ref = np.asarray(reference)
     mov_2d = mov[tuple(0 for _ in range(mov.ndim - 2))] if mov.ndim > 2 else mov
@@ -265,27 +344,32 @@ def multichannel_registration_op(moving: np.ndarray, reference: np.ndarray, upsa
     return corrected, np.asarray(shift_yx, dtype=float)
 
 
-def photobleaching_correction_op(arr: np.ndarray, method: str = 'exponential') -> np.ndarray:
-    """Correct fluorescence photobleaching along axis 0 (time)."""
+def photobleaching_correction_op(arr: np.ndarray, method: str = 'exponential', *, axis: int = 0) -> np.ndarray:
+    """Correct fluorescence photobleaching along an explicit non-spatial axis (e.g. T)."""
     data = np.asarray(arr)
-    if data.ndim < 3 or data.shape[0] < 2:
+    if data.ndim < 3:
+        return data.copy()
+    lead = data.ndim - 2
+    if not 0 <= axis < lead:
+        raise ValueError(f'Photobleaching axis {axis} must be a leading non-spatial axis (0..{lead - 1}).')
+    moved = np.moveaxis(data, axis, 0)
+    n = moved.shape[0]
+    if n < 2:
         return data.copy()
     dtype = data.dtype
-    n = data.shape[0]
     m = method.lower()
     if m == 'histogram':
-        ref = data[0]
-        out = np.empty_like(data)
-        out[0] = ref
+        ref = moved[0]
+        out_m = np.empty_like(moved)
+        out_m[0] = ref
         for t in range(1, n):
-            out[t] = _preserve_dtype(match_histograms(data[t], ref), dtype)
-        return out
+            out_m[t] = _preserve_dtype(match_histograms(moved[t], ref), dtype)
+        return np.moveaxis(out_m, 0, axis)
 
-    means = np.array([float(np.nanmean(data[t].astype(np.float64))) for t in range(n)], dtype=np.float64)
+    means = np.array([float(np.nanmean(moved[t].astype(np.float64))) for t in range(n)], dtype=np.float64)
     if m == 'ratio':
         factors = np.where(means > 1e-12, means[0] / means, 1.0)
     else:
-        # Exponential decay fit: I(t) = a * exp(-b * t) + c
         t_idx = np.arange(n, dtype=np.float64)
         try:
             p0 = [max(1e-3, means[0] - means[-1]), 1.0 / max(n, 2), min(means)]
@@ -295,10 +379,10 @@ def photobleaching_correction_op(arr: np.ndarray, method: str = 'exponential') -
         except Exception:
             factors = np.where(means > 1e-12, means[0] / means, 1.0)
 
-    out = np.empty_like(data)
+    out_m = np.empty_like(moved)
     for t in range(n):
-        out[t] = _preserve_dtype(data[t].astype(np.float64) * factors[t], dtype)
-    return out
+        out_m[t] = _preserve_dtype(moved[t].astype(np.float64) * factors[t], dtype)
+    return np.moveaxis(out_m, 0, axis)
 
 
 def flatfield_correction_op(arr: np.ndarray, flat_field: np.ndarray | None = None,
@@ -400,9 +484,9 @@ PROCESS_SPECS = {
     'projection': {
         'title': 'Intensity Projection',
         'suffix': 'Projection',
+        'needs_axis': True,
         'params': [
             ('mode', 'Projection Mode', 'choice', 'max', ('max', 'mean', 'min', 'median', 'std', 'sum'), None, False),
-            ('axis', 'Stack Axis Index', 'int', 0, 0, 4, False),
         ],
     },
     'transform': {
@@ -426,6 +510,7 @@ PROCESS_SPECS = {
     'drift_correction': {
         'title': 'Time-Series Drift Correction',
         'suffix': 'Drift Corrected',
+        'needs_axis': True,
         'params': [
             ('ref_frame', 'Reference Frame', 'int', 0, 0, 10000, False),
             ('upsample_factor', 'Subpixel Precision', 'int', 10, 1, 50, False),
@@ -442,6 +527,7 @@ PROCESS_SPECS = {
     'photobleaching': {
         'title': 'Photobleaching Correction',
         'suffix': 'Bleach Corrected',
+        'needs_axis': True,
         'params': [
             ('method', 'Method', 'choice', 'exponential', ('exponential', 'ratio', 'histogram'), None, False),
         ],
@@ -475,10 +561,7 @@ def execute_process_operation(
     secondary_data: np.ndarray | None = None,
     roi_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, dict]:
-    """Run a registered processing operation on a 2D plane or full stack.
-
-    Returns (result_array, extra_info_dict).
-    """
+    """Run a registered processing operation on a 2D plane or full stack."""
     def _to_px(val: float) -> float:
         if units == 'µm' and pixel_size_um and pixel_size_um > 0:
             return float(val) / float(pixel_size_um)
@@ -505,28 +588,39 @@ def execute_process_operation(
     elif op_key == 'clahe':
         res = clahe_op(data, clip_limit=float(params.get('clip_limit', 0.02)))
     elif op_key == 'projection':
-        res = intensity_projection_op(data, axis=int(params.get('axis', 0)), mode=params.get('mode', 'max'))
+        ax = int(params.get('axis', 0))
+        res = intensity_projection_op(data, axis=ax, mode=params.get('mode', 'max'))
+        extra['collapsed_axis'] = ax
     elif op_key == 'transform':
         res = transform_image_op(
             data, mode=params.get('mode', 'rotate'),
             angle_deg=float(params.get('angle_deg', 90.0)),
             scale_factor=float(params.get('scale_factor', 1.0)),
+            crop_bounds=params.get('crop_bounds'),
         )
     elif op_key == 'math':
         res = image_math_op(data, op=params.get('op', 'ratio'), arr_b=secondary_data,
                             constant=float(params.get('constant', 1.0)))
     elif op_key == 'drift_correction':
-        res, shifts = drift_correction_op(data, ref_frame=int(params.get('ref_frame', 0)),
-                                          upsample_factor=int(params.get('upsample_factor', 10)))
+        ax = int(params.get('axis', 0))
+        res, shifts = drift_correction_op(
+            data, ref_frame=int(params.get('ref_frame', 0)),
+            upsample_factor=int(params.get('upsample_factor', 10)),
+            axis=ax,
+        )
+        extra['axis'] = ax
         extra['shifts_yx'] = shifts.tolist()
     elif op_key == 'channel_registration':
         if secondary_data is None:
             raise ValueError('Select a reference channel for Multi-Channel Registration.')
-        res, shift_yx = multichannel_registration_op(data, secondary_data,
-                                                     upsample_factor=int(params.get('upsample_factor', 10)))
+        res, shift_yx = multichannel_registration_op(
+            data, secondary_data, upsample_factor=int(params.get('upsample_factor', 10)),
+        )
         extra['shift_yx'] = shift_yx.tolist()
     elif op_key == 'photobleaching':
-        res = photobleaching_correction_op(data, method=params.get('method', 'exponential'))
+        ax = int(params.get('axis', 0))
+        res = photobleaching_correction_op(data, method=params.get('method', 'exponential'), axis=ax)
+        extra['axis'] = ax
     elif op_key == 'flatfield':
         res = flatfield_correction_op(data, dark_offset=float(params.get('dark_offset', 0.0)),
                                       smooth_sigma=_to_px(params.get('smooth_sigma', 40.0)))
@@ -543,9 +637,9 @@ def execute_process_operation(
 # ---------------------------------------------------------------------------
 
 class ProcessDialog(QDialog):
-    """Unified Process dialog matching Section V with Source, Units, Scope, Live Preview, Create New Layer."""
+    """Unified Process dialog with explicit axis selection and raw-channel protection."""
 
-    preview_requested = Signal(object, np.ndarray)   # (source_layer, preview_2d)
+    preview_requested = Signal(object, np.ndarray)
     preview_cleared = Signal()
 
     def __init__(self, op_key: str, layers: list, *, roi_mask: np.ndarray | None = None,
@@ -563,18 +657,16 @@ class ProcessDialog(QDialog):
         self._preview_timer.timeout.connect(self._emit_preview)
 
         self.setWindowTitle(self.spec['title'])
-        self.resize(410, 360)
+        self.resize(420, 390)
         layout = QVBoxLayout(self)
         form = QFormLayout()
 
-        # Source channel selector
         self.source_combo = QComboBox(self)
         for layer in self.layers:
             self.source_combo.addItem(channel_presentation(layer)[0], layer)
-        self.source_combo.currentIndexChanged.connect(self._schedule_preview)
+        self.source_combo.currentIndexChanged.connect(self._on_source_changed)
         form.addRow('Source', self.source_combo)
 
-        # Optional secondary channel selector
         self.secondary_combo = None
         if self.spec.get('needs_secondary'):
             self.secondary_combo = QComboBox(self)
@@ -587,7 +679,12 @@ class ProcessDialog(QDialog):
             self.secondary_combo.currentIndexChanged.connect(self._schedule_preview)
             form.addRow('Reference / Ch B', self.secondary_combo)
 
-        # Dynamic parameters
+        # Explicit stack-axis selector (prevents treating P or Z as T during drift/bleach correction!)
+        self.axis_combo = None
+        if self.spec.get('needs_axis'):
+            self.axis_combo = QComboBox(self)
+            form.addRow('Process Axis', self.axis_combo)
+
         self._param_widgets = {}
         has_spatial = False
         init = initial_params or {}
@@ -618,7 +715,6 @@ class ProcessDialog(QDialog):
             self._param_widgets[pkey] = (ptype, w)
             form.addRow(label, w)
 
-        # Units selector
         self.units_combo = QComboBox(self)
         self.units_combo.addItems(('px', 'µm'))
         if has_spatial and self.layers:
@@ -640,28 +736,95 @@ class ProcessDialog(QDialog):
         self.scope_roi = QRadioButton('Selected ROI')
         self.scope_stack.setChecked(True)
         self.scope_roi.setEnabled(self._roi_mask is not None)
+        if self.spec.get('needs_axis'):
+            self.scope_frame.setEnabled(False)
+            self.scope_roi.setEnabled(False)
         for rb in (self.scope_frame, self.scope_stack, self.scope_roi):
+            rb.toggled.connect(self._sync_create_new_guard)
             s_layout.addWidget(rb)
         layout.addWidget(scope_box)
 
-        # Live Preview & Create New Layer
         self.live_preview_cb = QCheckBox('Live Preview')
-        self.live_preview_cb.setChecked(op_key not in ('projection', 'drift_correction', 'photobleaching'))
+        self.live_preview_cb.setChecked(not self.spec.get('needs_axis'))
         self.live_preview_cb.toggled.connect(self._on_preview_toggled)
         self.create_new_cb = QCheckBox('Create New Layer (preserve raw data)')
         self.create_new_cb.setChecked(True)
         layout.addWidget(self.live_preview_cb)
         layout.addWidget(self.create_new_cb)
 
+        self._axis_warning = QLabel()
+        self._axis_warning.setStyleSheet('color: #f59e0b; font-size: 11px;')
+        self._axis_warning.setWordWrap(True)
+        self._axis_warning.hide()
+        layout.addWidget(self._axis_warning)
+
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel | QDialogButtonBox.StandardButton.Apply)
-        apply_btn = buttons.button(QDialogButtonBox.StandardButton.Apply)
-        apply_btn.setDefault(True)
-        apply_btn.clicked.connect(self.accept)
+        self.apply_btn = buttons.button(QDialogButtonBox.StandardButton.Apply)
+        self.apply_btn.setDefault(True)
+        self.apply_btn.clicked.connect(self._accept_checked)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
-        if self.live_preview_cb.isChecked():
-            self._schedule_preview()
+        self._on_source_changed()
+        if self.axis_combo is not None:
+            self.axis_combo.currentIndexChanged.connect(self._sync_create_new_guard)
+
+    def _on_source_changed(self):
+        src = self.source_combo.currentData()
+        if self.axis_combo is not None and src is not None:
+            self.axis_combo.clear()
+            lead = max(0, src.ndim - 2)
+            t_ax = resolve_time_axis(src.axis_labels, src.ndim)
+            if lead == 0:
+                self.axis_combo.addItem('(2D image — no stack axis)', None)
+            else:
+                if self.op_key in ('drift_correction', 'photobleaching') and t_ax is None:
+                    self.axis_combo.addItem('-- Select axis explicitly --', None)
+                    self._axis_warning.setText('No explicit T axis found. Choose the target stack axis explicitly to avoid processing Z or P by mistake.')
+                    self._axis_warning.show()
+                else:
+                    self._axis_warning.hide()
+                for idx in range(lead):
+                    lbl = src.axis_labels[idx] if idx < len(src.axis_labels) else f'Axis {idx}'
+                    size = src.data.shape[idx] if not src.multiscale else src.data[0].shape[idx]
+                    self.axis_combo.addItem(f'{idx}: {lbl} ({size} planes)', idx)
+                if t_ax is not None:
+                    pos = self.axis_combo.findData(t_ax)
+                    if pos >= 0:
+                        self.axis_combo.setCurrentIndex(pos)
+        self._sync_create_new_guard()
+        self._schedule_preview()
+
+    def _sync_create_new_guard(self):
+        """Force Create New Layer whenever overwriting would alter shape/ndim or mutate a raw file channel."""
+        src = self.source_combo.currentData()
+        must_new = False
+        if src is not None:
+            if getattr(getattr(src, 'source', None), 'path', None):
+                must_new = True
+            if self.scope_frame.isChecked() and src.ndim > 2:
+                must_new = True
+            if self.op_key in ('projection', 'transform'):
+                must_new = True
+        if must_new:
+            self.create_new_cb.setChecked(True)
+            self.create_new_cb.setEnabled(False)
+            self.create_new_cb.setToolTip('Original file channels and shape-changing operations always create a new child layer.')
+        else:
+            self.create_new_cb.setEnabled(True)
+            self.create_new_cb.setToolTip('Uncheck only to overwrite an in-memory derived layer of identical shape.')
+        if hasattr(self, 'apply_btn'):
+            axis_valid = (self.axis_combo is None) or (self.axis_combo.currentData() is not None)
+            self.apply_btn.setEnabled(axis_valid)
+            if axis_valid:
+                self._axis_warning.hide()
+
+    def _accept_checked(self):
+        if self.axis_combo is not None and self.axis_combo.currentData() is None:
+            self._axis_warning.setText('Please choose a valid stack axis before applying.')
+            self._axis_warning.show()
+            return
+        self.accept()
 
     def get_settings(self) -> dict:
         params = {}
@@ -672,12 +835,16 @@ class ProcessDialog(QDialog):
                 params[pkey] = w.isChecked()
             else:
                 params[pkey] = w.currentText()
+        axis_val = int(self.axis_combo.currentData()) if (self.axis_combo is not None and self.axis_combo.currentData() is not None) else None
+        if axis_val is not None:
+            params['axis'] = axis_val
         scope = 'frame' if self.scope_frame.isChecked() else ('roi' if self.scope_roi.isChecked() else 'stack')
         return {
             'op_key': self.op_key,
             'source_layer': self.source_combo.currentData(),
             'secondary_layer': self.secondary_combo.currentData() if self.secondary_combo is not None else None,
             'params': params,
+            'axis': axis_val,
             'units': self.units_combo.currentText(),
             'scope': scope,
             'create_new': self.create_new_cb.isChecked(),
