@@ -213,7 +213,8 @@ class _SubtoolButton(QToolButton):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
-        if self._press_timer.isActive() and not self.rect().contains(event.position().toPoint()):
+        pos = event.position().toPoint() if hasattr(event, 'position') else event.pos()
+        if self._press_timer.isActive() and not self.rect().contains(pos):
             self._press_timer.stop()
         QAbstractButton.mouseMoveEvent(self, event)
 

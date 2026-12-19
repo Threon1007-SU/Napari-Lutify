@@ -601,7 +601,8 @@ class ContrastPlot(QLabel):
             return
 
         rect = self._plot_rect()
-        fraction = float(np.clip((event.position().x() - rect.left()) / rect.width(), 0, 1))
+        ev_pos = event.position() if hasattr(event, 'position') else event.posF()
+        fraction = float(np.clip((ev_pos.x() - rect.left()) / rect.width(), 0, 1))
         lo, hi = self._domain()
         anchor = lo + fraction * (hi - lo)
         span = (hi - lo) * 1.4 ** -float(np.clip(steps, -8, 8))

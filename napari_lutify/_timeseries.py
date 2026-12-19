@@ -966,7 +966,7 @@ class TimeTraceCanvas(QWidget):
 
     def mousePressEvent(self, event):
         rect = self._plot_rect()
-        pos = event.position()
+        pos = event.position() if hasattr(event, 'position') else event.localPos()
         if not rect.contains(pos) or len(self._times) == 0:
             return super().mousePressEvent(event)
         idx = self._x_to_index(pos.x(), rect)
@@ -1003,7 +1003,8 @@ class TimeTraceCanvas(QWidget):
 
     def mouseMoveEvent(self, event):
         if self._drag_start_x is not None:
-            self._drag_cur_x = event.position().x()
+            pos = event.position() if hasattr(event, 'position') else event.localPos()
+            self._drag_cur_x = pos.x()
             self.update()
             event.accept()
             return
@@ -1012,8 +1013,9 @@ class TimeTraceCanvas(QWidget):
     def mouseReleaseEvent(self, event):
         if self._drag_start_x is not None and event.button() == Qt.MouseButton.LeftButton:
             rect = self._plot_rect()
+            pos = event.position() if hasattr(event, 'position') else event.localPos()
             i0 = self._x_to_index(self._drag_start_x, rect)
-            i1 = self._x_to_index(event.position().x(), rect)
+            i1 = self._x_to_index(pos.x(), rect)
             self._drag_start_x = None
             self._drag_cur_x = None
             a, b = sorted((i0, i1))
@@ -1676,23 +1678,25 @@ class _KymographCanvas(QWidget):
             painter.drawLine(self._drag_start, self._drag_end)
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton and self._plot_rect().contains(event.position()):
-            self._drag_start = event.position()
-            self._drag_end = event.position()
+        pos = event.position() if hasattr(event, 'position') else event.localPos()
+        if event.button() == Qt.MouseButton.LeftButton and self._plot_rect().contains(pos):
+            self._drag_start = pos
+            self._drag_end = pos
             self.update()
 
     def mouseMoveEvent(self, event):
         if self._drag_start is not None:
-            self._drag_end = event.position()
+            self._drag_end = event.position() if hasattr(event, 'position') else event.localPos()
             self.update()
 
     def mouseReleaseEvent(self, event):
         if self._drag_start is not None and event.button() == Qt.MouseButton.LeftButton:
             rect = self._plot_rect()
+            pos = event.position() if hasattr(event, 'position') else event.localPos()
             p0 = QPointF(np.clip((self._drag_start.x() - rect.left()) / rect.width(), 0, 1),
                          np.clip((self._drag_start.y() - rect.top()) / rect.height(), 0, 1))
-            p1 = QPointF(np.clip((event.position().x() - rect.left()) / rect.width(), 0, 1),
-                         np.clip((event.position().y() - rect.top()) / rect.height(), 0, 1))
+            p1 = QPointF(np.clip((pos.x() - rect.left()) / rect.width(), 0, 1),
+                         np.clip((pos.y() - rect.top()) / rect.height(), 0, 1))
             self._drag_start = self._drag_end = None
             dists = self._kymo['distances']
             times = self._kymo['times']

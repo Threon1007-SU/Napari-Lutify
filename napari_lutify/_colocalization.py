@@ -347,22 +347,24 @@ class _CytofluorogramCanvas(QWidget):
             self.brush_cleared.emit()
             self.update()
             return
-        if event.button() == Qt.MouseButton.LeftButton and self._plot_rect().contains(event.position()):
-            self._drag_start = event.position()
-            self._drag_end = event.position()
+        ev_pos = event.position() if hasattr(event, 'position') else event.localPos()
+        if event.button() == Qt.MouseButton.LeftButton and self._plot_rect().contains(ev_pos):
+            self._drag_start = ev_pos
+            self._drag_end = ev_pos
             self._brush_rect_data = None
             self.update()
 
     def mouseMoveEvent(self, event):
         if self._drag_start is not None:
-            self._drag_end = event.position()
+            self._drag_end = event.position() if hasattr(event, 'position') else event.localPos()
             self.update()
 
     def mouseReleaseEvent(self, event):
         if self._drag_start is not None and event.button() == Qt.MouseButton.LeftButton:
             rect = self._plot_rect()
             a0, b0 = self._screen_to_data(self._drag_start, rect)
-            a1, b1 = self._screen_to_data(event.position(), rect)
+            ev_pos = event.position() if hasattr(event, 'position') else event.localPos()
+            a1, b1 = self._screen_to_data(ev_pos, rect)
             self._drag_start = self._drag_end = None
             lo_a, hi_a = sorted((a0, a1))
             lo_b, hi_b = sorted((b0, b1))

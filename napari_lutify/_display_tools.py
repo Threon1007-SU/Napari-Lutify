@@ -472,14 +472,14 @@ class _SyncedImagePane(QWidget):
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
             self._dragging = True
-            self._last_pos = event.position()
+            self._last_pos = event.position() if hasattr(event, 'position') else event.localPos()
             self.activated.emit(self)
             event.accept()
         else:
             super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
-        pos = event.position()
+        pos = event.position() if hasattr(event, 'position') else event.localPos()
         target = self._image_rect()
         if target.width() > 0 and target.height() > 0:
             nx = (pos.x() - target.left()) / target.width()
