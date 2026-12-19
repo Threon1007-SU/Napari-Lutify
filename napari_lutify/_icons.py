@@ -200,11 +200,17 @@ def _render_svg_icon(svg: str, size: int) -> QIcon:
     return icon
 
 
-def _dimmed_hex(color: str, alpha: float = 0.42) -> str:
-    c = QColor(color)
-    if not c.isValid():
+def _blended_hex(color: str, bg: str, weight: float = 0.45) -> str:
+    """Return a solid #RRGGBB hex color compatible with SVG Tiny 1.2 (Qt5 & Qt6 QSvgRenderer)."""
+    fg_c = QColor(color)
+    bg_c = QColor(bg)
+    if not fg_c.isValid() or not bg_c.isValid():
         return color
-    return f'rgba({c.red()},{c.green()},{c.blue()},{alpha:.2f})'
+    w = max(0.0, min(1.0, float(weight)))
+    r = int(round(fg_c.red() * w + bg_c.red() * (1.0 - w)))
+    g = int(round(fg_c.green() * w + bg_c.green() * (1.0 - w)))
+    b = int(round(fg_c.blue() * w + bg_c.blue() * (1.0 - w)))
+    return f'#{r:02x}{g:02x}{b:02x}'
 
 
 def tool_icon(name: str, color: str, size: int) -> QIcon:
@@ -217,11 +223,13 @@ def stateful_tool_icon(
     checked_color: str,
     size: int,
     disabled_color: str | None = None,
+    panel_bg: str = '#202124',
 ) -> QIcon:
     """Native multi-state QIcon (normal, checked, disabled) with zero Python paintEvent."""
     off_svg = _svg_for_name(name, color)
     on_svg = _svg_for_name(name, checked_color)
-    dis_svg = _svg_for_name(name, disabled_color or _dimmed_hex(color))
+    dis_hex = disabled_color or _blended_hex(color, panel_bg, 0.45)
+    dis_svg = _svg_for_name(name, dis_hex)
     icon = QIcon()
     for scale in (1, 2, 3):
         pm_off = _render_pixmap(off_svg, size, scale)
@@ -236,10 +244,11 @@ def stateful_tool_icon(
     return icon
 
 
-def corner_badge_icon(color: str, size: int = 14) -> QIcon:
+def corner_badge_icon(color: str, size: int = 14, *, disabled_color: str | None = None, panel_bg: str = '#202124') -> QIcon:
     """Native QIcon for the 5x5 bottom-right subtool triangle inside a 14x14 corner hit zone."""
     svg = _CORNER_TRIANGLE_SVG.format(color=color)
-    dis_svg = _CORNER_TRIANGLE_SVG.format(color=_dimmed_hex(color, 0.35))
+    dis_hex = disabled_color or _blended_hex(color, panel_bg, 0.42)
+    dis_svg = _CORNER_TRIANGLE_SVG.format(color=dis_hex)
     icon = QIcon()
     for scale in (1, 2, 3):
         icon.addPixmap(_render_pixmap(svg, size, scale), QIcon.Mode.Normal, QIcon.State.Off)

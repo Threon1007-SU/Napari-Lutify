@@ -793,30 +793,40 @@ class MeasurementOverlay(QObject):
         theme = get_theme(self.viewer.theme)
         is_dark = QColor(theme.background.as_hex()).lightness() < 128
         if is_dark:
+            panel_bg = '#202124'
             icon_hex = '#D8DCE2'
+            disabled_hex = '#72767E'
             hover_bg = '#393D44'
             checked_bg = '#293E50'
             checked_icon = '#93D4FF'
             checked_border = '#4E82AE'
             focus_border = '#93D4FF'
             corner_hex = '#8E95A0'
+            corner_dis_hex = '#585C64'
         else:
+            panel_bg = '#FBFBFC'
             icon_hex = '#24272D'
+            disabled_hex = '#9BA0A8'
             hover_bg = '#E8EBEF'
             checked_bg = '#E1F0FF'
             checked_icon = '#005C9F'
             checked_border = '#7CB8EE'
             focus_border = '#005C9F'
             corner_hex = '#707782'
+            corner_dis_hex = '#B2B7BF'
 
-        corner_norm = corner_badge_icon(corner_hex, _CORNER_HIT_SIZE)
-        corner_chk = corner_badge_icon(checked_icon, _CORNER_HIT_SIZE)
+        corner_norm = corner_badge_icon(corner_hex, _CORNER_HIT_SIZE, disabled_color=corner_dis_hex, panel_bg=panel_bg)
+        corner_chk = corner_badge_icon(checked_icon, _CORNER_HIT_SIZE, disabled_color=corner_dis_hex, panel_bg=panel_bg)
 
-        self.select_button.setIcon(stateful_tool_icon('select', icon_hex, checked_icon, _TOOL_ICON_SIZE))
+        self.select_button.setIcon(
+            stateful_tool_icon('select', icon_hex, checked_icon, _TOOL_ICON_SIZE, disabled_color=disabled_hex, panel_bg=panel_bg)
+        )
         self.select_button.set_corner_icons(corner_norm, corner_chk)
         for name, (_, icon, _) in _TOOL_GROUPS.items():
             btn = self.tool_buttons[name]
-            btn.setIcon(stateful_tool_icon(icon, icon_hex, checked_icon, _TOOL_ICON_SIZE))
+            btn.setIcon(
+                stateful_tool_icon(icon, icon_hex, checked_icon, _TOOL_ICON_SIZE, disabled_color=disabled_hex, panel_bg=panel_bg)
+            )
             btn.set_corner_icons(corner_norm, corner_chk)
         self.options.setIcon(tool_icon('settings_gear', icon_hex, _TOOL_ICON_SIZE))
 

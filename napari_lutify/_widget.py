@@ -575,7 +575,7 @@ class NapariLutify(QWidget):
         self.viewer.window.window_menu.addAction(self._controls_dock.toggleViewAction())
         self._controls_dock.show()
         main_window.resizeDocks([self._controls_dock, dock], [720, 260], Qt.Orientation.Vertical)
-        main_window.resizeDocks([dock], [325], Qt.Orientation.Horizontal)
+        main_window.resizeDocks([dock], [360], Qt.Orientation.Horizontal)
         if canvas_layout.indexOf(self.channel_bar) < 0:
             canvas_layout.insertWidget(dimensions_index, self.channel_bar)
         if canvas_layout.indexOf(self.time_trace_panel) < 0:
@@ -2438,7 +2438,7 @@ class NapariLutify(QWidget):
                 color: {text_hex};
                 border: 1px solid {btn_border};
                 border-radius: 5px;
-                padding: 0 10px;
+                padding: 0 6px;
                 font-weight: 500;
             }}
             QPushButton#lutifyOpenImages:hover {{ background: {btn_hover}; }}
