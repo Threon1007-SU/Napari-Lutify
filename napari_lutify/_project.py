@@ -367,6 +367,11 @@ def snapshot_project_state(browser, *, notes: str = '') -> dict:
              'zoom_factor': ins.zoom_factor, 'border_color': ins.border_color}
             for ins in browser.pinned_insets
         ],
+        'overlay_config': (
+            browser.overlay_config.to_dict()
+            if getattr(browser, 'overlay_config', None) is not None
+            else None
+        ),
     }
 
 
@@ -448,6 +453,7 @@ def write_project_snapshot(
         'experimental_events': snapshot.get('experimental_events', []),
         'operation_history': snapshot.get('operation_history', []),
         'pinned_insets': snapshot.get('pinned_insets', []),
+        'overlay_config': snapshot.get('overlay_config'),
     }
 
     text = json.dumps(manifest, indent=2, ensure_ascii=False)

@@ -12,9 +12,11 @@ from pathlib import Path
 
 import numpy as np
 import tifffile
+from matplotlib import patheffects as mpl_pe
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
-from matplotlib.patches import Polygon as MplPolygon, Rectangle as MplRect
+from matplotlib.lines import Line2D
+from matplotlib.patches import FancyBboxPatch, Polygon as MplPolygon, Rectangle as MplRect
 from qtpy.QtCore import Qt
 from qtpy.QtGui import QImage, QPixmap
 from qtpy.QtWidgets import (
@@ -28,6 +30,20 @@ from ._display_tools import (
     extract_2d_plane, render_channels_rgb,
 )
 from ._lut_controls import channel_presentation
+from ._overlay_style import (
+    ChannelLabelStyle,
+    FrameCounterStyle,
+    OverlayConfig,
+    ScaleBarStyle,
+    TimestampStyle,
+    WatermarkStyle,
+    choose_scale_bar_length,
+    format_length_value_and_unit,
+    format_timestamp_text,
+    resolve_scale_bar_colors,
+    resolve_scale_bar_metrics,
+    tile_shows_scale_bar,
+)
 from ._reader import get_frame_timestamps
 
 
@@ -170,6 +186,492 @@ def export_ome_tiff(
 
 
 # ---------------------------------------------------------------------------
+# Unified Overlay Studio -> Matplotlib Vector/Raster Renderers (Export Parity)
+# ---------------------------------------------------------------------------
+
+def _mpl_font_weight(weight: str) -> str:
+    return {
+        'Light': 'light',
+        'Regular': 'normal',
+        'Medium': 'medium',
+        'Bold': 'bold',
+    }.get(str(weight), 'normal')
+
+
+def _mpl_path_effects(
+    *,
+    outline: bool = False,
+    outline_color: str = '#000000',
+    outline_width_pt: float = 1.0,
+    outline_opacity: float = 0.85,
+    shadow: bool = False,
+) -> list:
+    effects = []
+    if shadow:
+        effects.append(
+            mpl_pe.withStroke(
+                linewidth=max(2.2, outline_width_pt * 3.0 + 1.4),
+                foreground='#000000',
+                alpha=0.35,
+            )
+        )
+    if outline and outline_width_pt > 0:
+        effects.append(
+            mpl_pe.withStroke(
+                linewidth=max(0.6, outline_width_pt * 2.0),
+                foreground=outline_color,
+                alpha=max(0.0, min(1.0, float(outline_opacity))),
+            )
+        )
+    if effects:
+        effects.append(mpl_pe.Normal())
+    return effects
+
+
+def _sample_panel_luminance(rgb: np.ndarray | None, position_key: str) -> float:
+    if rgb is None or rgb.size == 0 or rgb.ndim < 2:
+        return 0.0
+    h, w = rgb.shape[:2]
+    y0, y1 = (0, max(1, h // 4)) if 'top' in position_key else (
+        (max(0, h - max(1, h // 4)), h) if 'bottom' in position_key else (h // 3, max(h // 3 + 1, 2 * h // 3))
+    )
+    x0, x1 = (0, max(1, w // 3)) if 'left' in position_key else (
+        (max(0, w - max(1, w // 3)), w) if 'right' in position_key else (w // 3, max(w // 3 + 1, 2 * w // 3))
+    )
+    patch = np.asarray(rgb[y0:y1, x0:x1], dtype=float)
+    if patch.size == 0:
+        return 0.0
+    if patch.max() > 1.5:
+        patch = patch / 255.0
+    if patch.ndim == 3 and patch.shape[2] >= 3:
+        lum = 0.2126 * patch[..., 0] + 0.7152 * patch[..., 1] + 0.0722 * patch[..., 2]
+        return float(np.mean(lum))
+    return float(np.mean(patch))
+
+
+def _axes_anchor_xy(position_key: str, margin_x_frac: float, margin_y_frac: float) -> tuple[float, float, str, str]:
+    """Return (x_axes, y_axes, ha, va) in Matplotlib axes coordinates (0..1, bottom-left origin)."""
+    if 'left' in position_key:
+        x, ha = margin_x_frac, 'left'
+    elif 'right' in position_key:
+        x, ha = 1.0 - margin_x_frac, 'right'
+    else:
+        x, ha = 0.5, 'center'
+
+    if 'top' in position_key:
+        y, va = 1.0 - margin_y_frac, 'top'
+    elif 'bottom' in position_key:
+        y, va = margin_y_frac, 'bottom'
+    else:
+        y, va = 0.5, 'center'
+    return x, y, ha, va
+
+
+def draw_scale_bar_matplotlib(
+    ax,
+    img_w: int,
+    img_h: int,
+    um_per_px: float | None,
+    style: ScaleBarStyle,
+    *,
+    panel_logical_w: float = 320.0,
+    panel_logical_h: float | None = None,
+    channel_color: str | None = None,
+    rgb: np.ndarray | None = None,
+    dpi: int = 300,
+) -> str | None:
+    """Render a publication-grade vector scale bar in Matplotlib matching live Overlay Studio."""
+    if not style.visible or um_per_px is None or um_per_px <= 0 or img_w <= 0 or img_h <= 0:
+        return None
+
+    pl_w = max(32.0, float(panel_logical_w))
+    pl_h = float(panel_logical_h) if panel_logical_h is not None else max(32.0, pl_w * (float(img_h) / max(1.0, float(img_w))))
+    data_per_lpx = float(img_w) / pl_w
+    um_per_lpx = float(um_per_px) * data_per_lpx
+
+    # Compute pixel-consistent metrics using the shared Overlay Studio math engine (96 logical px/in)
+    metrics = resolve_scale_bar_metrics(pl_w, pl_h, style, dpi=96.0)
+    comp = choose_scale_bar_length(
+        pl_w, pl_h, um_per_lpx, style, hide_label_override=metrics.hide_label_auto,
+    )
+    if comp is None:
+        return None
+
+    bar_data_len = float(comp.bar_px) * data_per_lpx
+    if bar_data_len < 2.0 or bar_data_len > max(img_w, img_h) * 0.94:
+        return None
+
+    val_str = comp.display_value
+    unit_str = comp.display_unit
+    disp_label = comp.display_text
+    show_text = bool(disp_label)
+    label_pos = metrics.effective_label_position
+
+    local_lum = _sample_panel_luminance(rgb, style.position)
+    bar_hex, lbl_hex = resolve_scale_bar_colors(
+        style,
+        channel_color=channel_color,
+        local_luminance=local_lum,
+    )
+
+    # Convert logical px (96 px/in) to Matplotlib typographic points (72 pt/in) and data px
+    px_to_pt = 0.75
+    font_pt = max(5.0, metrics.font_size_px * px_to_pt)
+    unit_pt = max(4.5, metrics.unit_font_size_px * px_to_pt)
+    thick_pt = max(0.5, metrics.bar_thickness_px * px_to_pt)
+    thick_data = max(0.8, metrics.bar_thickness_px * data_per_lpx)
+    gap_data = max(1.0, metrics.label_gap_px * data_per_lpx)
+    mx_data = max(2.0, metrics.margin_x_px * data_per_lpx)
+    my_data = max(2.0, metrics.margin_y_px * data_per_lpx)
+
+    is_vertical = style.orientation == 'vertical'
+    show_ticks = bool(style.end_ticks or style.style in ('classic', 'scientific'))
+    tick_h_data = max(thick_data * 1.5, metrics.tick_height_px * data_per_lpx) if show_ticks else 0.0
+    tick_lw_pt = max(0.5, metrics.tick_thickness_px * px_to_pt)
+
+    # Estimate text bounds in data units so pill backgrounds and margins never clip or overlap
+    char_w_data = metrics.font_size_px * 0.58 * data_per_lpx
+    text_h_data = metrics.font_size_px * 1.18 * data_per_lpx
+    text_w_data = max(char_w_data, len(disp_label) * char_w_data) if show_text else 0.0
+
+    bar_box_w = max(thick_data, tick_h_data) if is_vertical else bar_data_len
+    bar_box_h = bar_data_len if is_vertical else max(thick_data, tick_h_data)
+
+    if show_text and style.style == 'scientific' and not is_vertical:
+        content_w = max(bar_box_w, text_w_data * 1.45)
+        content_h = bar_box_h + gap_data + text_h_data
+    elif show_text and label_pos in ('above', 'below'):
+        content_w = max(bar_box_w, text_w_data)
+        content_h = bar_box_h + gap_data + text_h_data
+    elif show_text and label_pos in ('left', 'right'):
+        content_w = bar_box_w + gap_data + text_w_data
+        content_h = max(bar_box_h, text_h_data)
+    else:
+        content_w = bar_box_w
+        content_h = bar_box_h
+
+    show_bg = bool(style.bg_enabled or style.style == 'contrast')
+    pad_x = max(2.0, float(style.bg_padding_x) * data_per_lpx) if show_bg else 0.0
+    pad_y = max(2.0, float(style.bg_padding_y) * data_per_lpx) if show_bg else 0.0
+    total_w = content_w + 2.0 * pad_x
+    total_h = content_h + 2.0 * pad_y
+
+    # Anchor total box in image data coordinates (origin top-left, y down)
+    if style.custom_offset_frac is not None:
+        fx, fy = style.custom_offset_frac
+        box_x = float(fx) * max(0.0, img_w - total_w)
+        box_y = float(fy) * max(0.0, img_h - total_h)
+    else:
+        pos = style.position
+        if 'left' in pos:
+            box_x = mx_data
+        elif 'right' in pos:
+            box_x = img_w - mx_data - total_w
+        else:
+            box_x = (img_w - total_w) / 2.0
+
+        if 'top' in pos:
+            box_y = my_data
+        elif 'bottom' in pos:
+            box_y = img_h - my_data - total_h
+        else:
+            box_y = (img_h - total_h) / 2.0
+
+    box_x = max(1.0, min(max(1.0, img_w - total_w - 1.0), box_x))
+    box_y = max(1.0, min(max(1.0, img_h - total_h - 1.0), box_y))
+
+    cx0 = box_x + pad_x
+    cy0 = box_y + pad_y
+
+    # Contrast / custom rounded background pill
+    if show_bg:
+        bg_alpha = max(0.0, min(1.0, float(style.bg_opacity if style.bg_enabled else max(0.55, style.bg_opacity))))
+        r_data = max(1.0, float(style.bg_radius) * data_per_lpx)
+        pill = FancyBboxPatch(
+            (box_x, box_y),
+            total_w,
+            total_h,
+            boxstyle=f'round,pad=0,rounding_size={r_data:.3f}',
+            facecolor=style.bg_color,
+            edgecolor='none',
+            alpha=bg_alpha,
+            zorder=20,
+        )
+        ax.add_patch(pill)
+
+    # Compute bar & text placement inside (cx0, cy0, content_w, content_h)
+    if show_text and style.style == 'scientific' and not is_vertical:
+        bar_x = cx0 + (content_w - bar_box_w) / 2.0
+        bar_y = cy0 + text_h_data + gap_data
+    elif show_text and label_pos == 'above':
+        bar_x = cx0 + (content_w - bar_box_w) / 2.0
+        bar_y = cy0 + text_h_data + gap_data
+    elif show_text and label_pos == 'below':
+        bar_x = cx0 + (content_w - bar_box_w) / 2.0
+        bar_y = cy0
+    elif show_text and label_pos == 'left':
+        bar_x = cx0 + content_w - bar_box_w
+        bar_y = cy0 + (content_h - bar_box_h) / 2.0
+    elif show_text and label_pos == 'right':
+        bar_x = cx0
+        bar_y = cy0 + (content_h - bar_box_h) / 2.0
+    else:
+        bar_x = cx0 + (content_w - bar_box_w) / 2.0
+        bar_y = cy0 + (content_h - bar_box_h) / 2.0
+
+    bar_alpha = max(0.0, min(1.0, float(style.bar_opacity)))
+    lbl_alpha = max(0.0, min(1.0, float(style.label_opacity)))
+    outline_on = (
+        style.outline_mode == 'on'
+        or (style.outline_mode == 'auto' and not show_bg)
+    )
+    bar_effects = _mpl_path_effects(
+        outline=outline_on,
+        outline_color=style.outline_color,
+        outline_width_pt=style.outline_width * px_to_pt,
+        outline_opacity=style.outline_opacity,
+        shadow=style.shadow_enabled,
+    )
+    text_effects = _mpl_path_effects(
+        outline=bool(style.text_outline and not show_bg),
+        outline_color=style.outline_color,
+        outline_width_pt=style.outline_width * px_to_pt,
+        outline_opacity=style.outline_opacity,
+        shadow=style.shadow_enabled,
+    )
+    cap = 'round' if style.line_cap == 'round' else 'butt'
+
+    # Draw scale bar line (and optional end ticks / scientific midpoint tick)
+    if is_vertical:
+        bx = bar_x + bar_box_w / 2.0
+        by1, by2 = bar_y, bar_y + bar_data_len
+        line = Line2D([bx, bx], [by1, by2], color=bar_hex, linewidth=thick_pt,
+                      solid_capstyle=cap, alpha=bar_alpha, zorder=22)
+        if bar_effects:
+            line.set_path_effects(bar_effects)
+        ax.add_line(line)
+        if show_ticks:
+            ht = tick_h_data / 2.0
+            for ty in ([by1, (by1 + by2) / 2.0, by2] if style.style == 'scientific' else [by1, by2]):
+                tl = Line2D([bx - ht, bx + ht], [ty, ty], color=bar_hex, linewidth=tick_lw_pt,
+                            solid_capstyle='butt', alpha=bar_alpha, zorder=22)
+                if bar_effects:
+                    tl.set_path_effects(bar_effects)
+                ax.add_line(tl)
+    else:
+        by = bar_y + bar_box_h / 2.0
+        bx1, bx2 = bar_x, bar_x + bar_data_len
+        line = Line2D([bx1, bx2], [by, by], color=bar_hex, linewidth=thick_pt,
+                      solid_capstyle=cap, alpha=bar_alpha, zorder=22)
+        if bar_effects:
+            line.set_path_effects(bar_effects)
+        ax.add_line(line)
+        if show_ticks:
+            ht = tick_h_data / 2.0
+            tick_xs = [bx1, (bx1 + bx2) / 2.0, bx2] if style.style == 'scientific' else [bx1, bx2]
+            for tx in tick_xs:
+                tl = Line2D([tx, tx], [by - ht, by + ht], color=bar_hex, linewidth=tick_lw_pt,
+                            solid_capstyle='butt', alpha=bar_alpha, zorder=22)
+                if bar_effects:
+                    tl.set_path_effects(bar_effects)
+                ax.add_line(tl)
+
+    # Draw text label(s)
+    if show_text:
+        fw = _mpl_font_weight(style.font_weight)
+        ff = style.font_family or 'sans-serif'
+        if style.style == 'scientific' and not is_vertical:
+            mid_val, _ = format_length_value_and_unit(
+                comp.length_um / 2.0,
+                unit_mode=style.unit_mode,
+                decimal_places=style.decimal_places,
+                pixel_length=comp.bar_px / 2.0,
+            )
+            sub_pt = max(4.5, font_pt * 0.85)
+            for tx, tstr, ha_mode in (
+                (bar_x, '0', 'left'),
+                (bar_x + bar_data_len / 2.0, mid_val, 'center'),
+                (bar_x + bar_data_len, disp_label, 'right'),
+            ):
+                t = ax.text(
+                    tx, bar_y - gap_data * 0.7, tstr,
+                    color=lbl_hex, alpha=lbl_alpha, fontsize=sub_pt,
+                    fontfamily=ff, fontweight=fw, ha=ha_mode, va='bottom', zorder=23,
+                )
+                if text_effects:
+                    t.set_path_effects(text_effects)
+        else:
+            if label_pos == 'above':
+                ha_mode = style.label_alignment if style.label_alignment in ('left', 'center', 'right') else 'center'
+                tx = bar_x if ha_mode == 'left' else (bar_x + bar_box_w if ha_mode == 'right' else bar_x + bar_box_w / 2.0)
+                va_mode = 'bottom'
+                ty = bar_y - gap_data
+            elif label_pos == 'below':
+                ha_mode = style.label_alignment if style.label_alignment in ('left', 'center', 'right') else 'center'
+                tx = bar_x if ha_mode == 'left' else (bar_x + bar_box_w if ha_mode == 'right' else bar_x + bar_box_w / 2.0)
+                va_mode = 'top'
+                ty = bar_y + bar_box_h + gap_data
+            elif label_pos == 'left':
+                ha_mode = 'right'
+                va_mode = 'center'
+                tx = bar_x - gap_data
+                ty = bar_y + bar_box_h / 2.0
+            else:  # right
+                ha_mode = 'left'
+                va_mode = 'center'
+                tx = bar_x + bar_box_w + gap_data
+                ty = bar_y + bar_box_h / 2.0
+
+            # If unit scale differs significantly from 100%, render Value and Unit separately on same baseline
+            if val_str and unit_str and abs(float(style.unit_size_pct) - 100.0) >= 2.0:
+                val_w = len(val_str) * (metrics.font_size_px * 0.56 * data_per_lpx)
+                sp_w = metrics.font_size_px * 0.25 * data_per_lpx
+                unit_w = len(unit_str) * (metrics.unit_font_size_px * 0.56 * data_per_lpx)
+                tot_tw = val_w + sp_w + unit_w
+                if ha_mode == 'center':
+                    vx = tx - tot_tw / 2.0
+                elif ha_mode == 'right':
+                    vx = tx - tot_tw
+                else:
+                    vx = tx
+                tv = ax.text(
+                    vx, ty, val_str,
+                    color=lbl_hex, alpha=lbl_alpha, fontsize=font_pt,
+                    fontfamily=ff, fontweight=fw, ha='left', va=va_mode, zorder=23,
+                )
+                tu = ax.text(
+                    vx + val_w + sp_w, ty, unit_str,
+                    color=lbl_hex, alpha=lbl_alpha, fontsize=unit_pt,
+                    fontfamily=ff, fontweight=fw, ha='left', va=va_mode, zorder=23,
+                )
+                if text_effects:
+                    tv.set_path_effects(text_effects)
+                    tu.set_path_effects(text_effects)
+            else:
+                t = ax.text(
+                    tx, ty, disp_label,
+                    color=lbl_hex, alpha=lbl_alpha, fontsize=font_pt,
+                    fontfamily=ff, fontweight=fw, ha=ha_mode, va=va_mode, zorder=23,
+                )
+                if text_effects:
+                    t.set_path_effects(text_effects)
+    return comp.full_label
+
+
+def draw_channel_label_matplotlib(
+    ax,
+    raw_name: str,
+    channel_color: str,
+    cstyle: ChannelLabelStyle,
+    *,
+    bg_color: str = '#000000',
+    panel_logical_w: float = 320.0,
+):
+    """Render a channel label inside or above a Matplotlib panel matching Overlay Studio."""
+    if not cstyle.visible:
+        return
+    base_name = cstyle.merge_text if raw_name == 'Merge' else raw_name
+    display_name = cstyle.custom_names.get(raw_name, base_name)
+    is_dark_bg = str(bg_color).lower() in ('#000000', 'black')
+    if cstyle.use_channel_color:
+        if raw_name == 'Merge':
+            color = cstyle.merge_color if (cstyle.placement == 'inside' or is_dark_bg) else '#111111'
+        else:
+            color = channel_color
+    else:
+        color = cstyle.custom_color
+
+    font_pt = max(6.0, float(cstyle.font_size) * 0.75)
+    fw = _mpl_font_weight(cstyle.font_weight)
+    ff = cstyle.font_family or 'sans-serif'
+
+    if cstyle.placement == 'outside':
+        ha = 'left' if 'left' in cstyle.position else ('right' if 'right' in cstyle.position else 'center')
+        x_ax = 0.0 if ha == 'left' else (1.0 if ha == 'right' else 0.5)
+        ax.text(
+            x_ax, 1.02, display_name,
+            transform=ax.transAxes,
+            color=color,
+            fontsize=font_pt,
+            fontfamily=ff,
+            fontweight=fw,
+            ha=ha,
+            va='bottom',
+            alpha=max(0.0, min(1.0, float(cstyle.opacity))),
+            zorder=24,
+        )
+        return
+
+    mx_f = max(0.01, min(0.2, float(cstyle.margin_x) / max(80.0, panel_logical_w)))
+    my_f = max(0.01, min(0.2, float(cstyle.margin_y) / max(80.0, panel_logical_w)))
+    x_ax, y_ax, ha, va = _axes_anchor_xy(cstyle.position, mx_f, my_f)
+    bbox = (
+        {'facecolor': cstyle.bg_color, 'alpha': max(0.0, min(1.0, float(cstyle.bg_opacity))),
+         'edgecolor': 'none', 'boxstyle': 'round,pad=0.22'}
+        if cstyle.bg_enabled else None
+    )
+    t = ax.text(
+        x_ax, y_ax, display_name,
+        transform=ax.transAxes,
+        color=color,
+        fontsize=font_pt,
+        fontfamily=ff,
+        fontweight=fw,
+        ha=ha,
+        va=va,
+        alpha=max(0.0, min(1.0, float(cstyle.opacity))),
+        bbox=bbox,
+        zorder=24,
+    )
+    if cstyle.text_outline:
+        t.set_path_effects(_mpl_path_effects(outline=True, outline_color='#000000', outline_width_pt=0.85, outline_opacity=0.82))
+
+
+def draw_text_badge_matplotlib(
+    ax,
+    text: str,
+    *,
+    position: str,
+    font_family: str,
+    font_size_px: float,
+    font_weight: str,
+    color: str,
+    opacity: float,
+    margin_x: float,
+    margin_y: float,
+    show_background: bool,
+    bg_opacity: float,
+    outline: bool,
+    panel_logical_w: float = 320.0,
+):
+    if not text:
+        return
+    mx_f = max(0.01, min(0.25, float(margin_x) / max(80.0, panel_logical_w)))
+    my_f = max(0.01, min(0.25, float(margin_y) / max(80.0, panel_logical_w)))
+    x_ax, y_ax, ha, va = _axes_anchor_xy(position, mx_f, my_f)
+    bbox = (
+        {'facecolor': '#000000', 'alpha': max(0.0, min(1.0, float(bg_opacity))),
+         'edgecolor': 'none', 'boxstyle': 'round,pad=0.22'}
+        if show_background else None
+    )
+    t = ax.text(
+        x_ax, y_ax, text,
+        transform=ax.transAxes,
+        color=color,
+        fontsize=max(5.5, float(font_size_px) * 0.75),
+        fontfamily=font_family or 'sans-serif',
+        fontweight=_mpl_font_weight(font_weight),
+        ha=ha,
+        va=va,
+        alpha=max(0.0, min(1.0, float(opacity))),
+        bbox=bbox,
+        zorder=24,
+    )
+    if outline:
+        t.set_path_effects(_mpl_path_effects(outline=True, outline_color='#000000', outline_width_pt=0.8, outline_opacity=0.8))
+
+
+# ---------------------------------------------------------------------------
 # Publication Figure Composition (Vector Text/Annotations + Full-Res Raster)
 # ---------------------------------------------------------------------------
 
@@ -195,12 +697,28 @@ def compose_publication_figure(
     insets: list | None = None,
     show_insets: bool = False,
     dpi: int = 300,
+    overlay_config: OverlayConfig | None = None,
+    match_viewer: bool = True,
+    frame_time_s: float | None = None,
+    total_frames: int | None = None,
 ) -> Figure:
     """Create a Matplotlib Figure with high-res raster images and editable vector annotations."""
     panels = list(panel_specs)
     if show_insets and insets:
         for ins in insets:
             panels.append((f'Inset:{ins.name}', ins.border_color))
+
+    use_overlay = overlay_config is not None and bool(match_viewer)
+    cfg = overlay_config.clone() if use_overlay else None
+
+    eff_bg = cfg.panel_borders.canvas_bg if (cfg is not None and bg_color == '#000000') else bg_color
+    eff_border_color = cfg.panel_borders.color if (cfg is not None and border_color == '#ffffff') else border_color
+    eff_border_alpha = cfg.panel_borders.opacity if cfg is not None else 1.0
+    eff_border_width = (
+        (cfg.panel_borders.width if cfg.panel_borders.visible else 0.0)
+        if (cfg is not None and border_width == 1.0)
+        else border_width
+    )
 
     n_panels = max(1, len(panels))
     r_cnt = max(1, int(rows))
@@ -214,16 +732,19 @@ def compose_publication_figure(
     aspect = img_w / max(1, img_h)
     cell_h = 3.0
     cell_w = cell_h * aspect
-    fig = Figure(figsize=(cell_w * c_cnt + 0.4, cell_h * r_cnt + 0.4), dpi=dpi, facecolor=bg_color)
-    fig.subplots_adjust(left=0.02, right=0.98, top=0.96, bottom=0.02, wspace=spacing, hspace=spacing)
+    top_pad = 0.92 if (cfg is not None and cfg.channel_labels.visible and cfg.channel_labels.placement == 'outside') else 0.96
+    fig = Figure(figsize=(cell_w * c_cnt + 0.4, cell_h * r_cnt + 0.4), dpi=dpi, facecolor=eff_bg)
+    fig.subplots_adjust(left=0.02, right=0.98, top=top_pad, bottom=0.02, wspace=spacing, hspace=spacing)
 
     py_um, px_um = _layer_pixel_size_um(layers[0]) if layers else (None, None)
-    text_on_bg = '#ffffff' if bg_color.lower() in ('#000000', 'black') else '#111111'
+    text_on_bg = '#ffffff' if eff_bg.lower() in ('#000000', 'black') else '#111111'
     inset_map = {f'Inset:{ins.name}': ins for ins in (insets or [])}
+    panel_logical_w = max(180.0, cell_w * 96.0)
 
     for idx, (spec_name, spec_color) in enumerate(panels):
-        ax = fig.add_subplot(r_cnt, c_cnt, idx + 1, facecolor=bg_color)
+        ax = fig.add_subplot(r_cnt, c_cnt, idx + 1, facecolor=eff_bg)
         is_inset = spec_name in inset_map
+        is_merge = spec_name == 'Merge'
         if is_inset:
             ins = inset_map[spec_name]
             cy, cx = ins.center_yx
@@ -234,7 +755,7 @@ def compose_publication_figure(
             rgb = full[y0:y1, x0:x1]
             title = ins.name
             panel_px_um = px_um
-        elif spec_name == 'Merge':
+        elif is_merge:
             rgb = render_channels_rgb(layers, t_index=t_index, z_index=z_index, selected_channel_name='All')
             title = 'Merge'
             panel_px_um = px_um
@@ -250,8 +771,10 @@ def compose_publication_figure(
         ax.set_xticks([])
         ax.set_yticks([])
         for spine in ax.spines.values():
-            spine.set_edgecolor(border_color)
-            spine.set_linewidth(border_width)
+            spine.set_visible(eff_border_width > 0)
+            spine.set_edgecolor(eff_border_color)
+            spine.set_alpha(max(0.0, min(1.0, float(eff_border_alpha))))
+            spine.set_linewidth(eff_border_width)
 
         # Draw inset box callouts on main panels
         if not is_inset and show_insets and insets:
@@ -264,21 +787,33 @@ def compose_publication_figure(
 
         # Draw vector ROIs if requested
         if not is_inset and show_rois and rois:
+            roi_lw = cfg.roi_appearance.line_width if cfg is not None else 1.1
+            roi_fill_a = cfg.roi_appearance.fill_opacity if cfg is not None else 0.0
             for roi in rois:
                 if not roi.visible:
                     continue
                 for pts in roi.display_contours():
                     if len(pts) >= 3:
                         xy = np.column_stack([pts[:, 1], pts[:, 0]])
-                        poly = MplPolygon(xy, closed=True, fill=False, edgecolor=roi.color, linewidth=1.1)
+                        if roi_fill_a > 0.005:
+                            ax.add_patch(MplPolygon(xy, closed=True, fill=True, facecolor=roi.color,
+                                                    edgecolor='none', alpha=roi_fill_a))
+                        poly = MplPolygon(xy, closed=True, fill=False, edgecolor=roi.color,
+                                          linewidth=roi_lw)
                         ax.add_patch(poly)
 
         # Channel name label (vector text)
         if show_labels:
-            lbl_color = spec_color if (bg_color.lower() in ('#000000', 'black') and spec_name != 'Merge') else text_on_bg
-            ax.text(0.03, 0.96, title, transform=ax.transAxes, color=lbl_color,
-                    fontsize=label_font_size, fontweight='bold', va='top', ha='left',
-                    bbox={'facecolor': bg_color, 'alpha': 0.55, 'edgecolor': 'none', 'pad': 1.5})
+            if cfg is not None:
+                draw_channel_label_matplotlib(
+                    ax, title, spec_color, cfg.channel_labels,
+                    bg_color=eff_bg, panel_logical_w=panel_logical_w,
+                )
+            else:
+                lbl_color = spec_color if (eff_bg.lower() in ('#000000', 'black') and spec_name != 'Merge') else text_on_bg
+                ax.text(0.03, 0.96, title, transform=ax.transAxes, color=lbl_color,
+                        fontsize=label_font_size, fontweight='bold', va='top', ha='left',
+                        bbox={'facecolor': eff_bg, 'alpha': 0.55, 'edgecolor': 'none', 'pad': 1.5})
 
         # Panel letter A, B, C...
         if panel_letters in ('upper', 'lower') and idx < 26:
@@ -288,22 +823,108 @@ def compose_publication_figure(
 
         # Vector calibrated scale bar
         if show_scale_bar and panel_px_um and panel_px_um > 0:
-            bar_um = scale_bar_um if scale_bar_um > 0 else _nice_scale_bar_um(pw * 0.25 * panel_px_um)
-            bar_px = bar_um / panel_px_um
-            if 4 <= bar_px <= pw * 0.75:
-                x2 = pw - max(6.0, pw * 0.04)
-                x1 = x2 - bar_px
-                y = ph - max(6.0, ph * 0.05)
-                bar_h = max(1.5, ph * 0.015)
-                ax.add_patch(MplRect((x1, y - bar_h), bar_px, bar_h, facecolor='#ffffff', edgecolor='none'))
-                ax.text((x1 + x2) / 2.0, y - bar_h - max(2.0, ph * 0.018), _format_um(bar_um),
-                        color='#ffffff', fontsize=max(7.0, label_font_size - 2), ha='center', va='bottom',
-                        fontweight='bold')
+            if cfg is not None:
+                sb_style = cfg.clone().scale_bar
+                sb_style.visible = True
+                if scale_bar_um > 0:
+                    sb_style.length_mode = 'fixed'
+                    sb_style.fixed_length = float(scale_bar_um)
+                    sb_style.fixed_unit = 'µm'
+                show_this_panel = (
+                    is_inset
+                    or tile_shows_scale_bar(
+                        spec_name,
+                        is_merge_tile=is_merge,
+                        is_selected_tile=(idx == 0),
+                        has_multiple_tiles=(len(panels) > 1),
+                        style=sb_style,
+                    )
+                )
+                if show_this_panel:
+                    draw_scale_bar_matplotlib(
+                        ax, pw, ph, panel_px_um, sb_style,
+                        panel_logical_w=panel_logical_w,
+                        channel_color=spec_color,
+                        rgb=rgb,
+                        dpi=dpi,
+                    )
+            else:
+                sb_default = ScaleBarStyle(
+                    style='minimal',
+                    length_mode='fixed' if scale_bar_um > 0 else 'auto',
+                    fixed_length=float(scale_bar_um) if scale_bar_um > 0 else 10.0,
+                    fixed_unit='µm',
+                    font_size=max(8.0, label_font_size * 1.15),
+                    color_mode='white' if eff_bg.lower() in ('#000000', 'black') else 'black',
+                )
+                draw_scale_bar_matplotlib(
+                    ax, pw, ph, panel_px_um, sb_default,
+                    panel_logical_w=panel_logical_w,
+                    channel_color=spec_color,
+                    rgb=rgb,
+                    dpi=dpi,
+                )
+
+        # Optional Overlay Studio Timestamp, Frame Counter, Watermark on primary/first panel
+        if cfg is not None and idx == 0 and not is_inset:
+            if cfg.timestamp.visible and frame_time_s is not None:
+                ts_str = format_timestamp_text(frame_time_s, 's', cfg.timestamp.format_mode)
+                draw_text_badge_matplotlib(
+                    ax, ts_str,
+                    position=cfg.timestamp.position,
+                    font_family=cfg.timestamp.font_family,
+                    font_size_px=cfg.timestamp.font_size,
+                    font_weight=cfg.timestamp.font_weight,
+                    color=cfg.timestamp.color,
+                    opacity=cfg.timestamp.opacity,
+                    margin_x=cfg.timestamp.margin_x,
+                    margin_y=cfg.timestamp.margin_y,
+                    show_background=cfg.timestamp.bg_enabled,
+                    bg_opacity=cfg.timestamp.bg_opacity,
+                    outline=True,
+                    panel_logical_w=panel_logical_w,
+                )
+            if cfg.frame_counter.visible and t_index is not None and total_frames:
+                fc = cfg.frame_counter
+                fc_str = f'Frame {int(t_index) + 1} / {int(total_frames)}'
+                draw_text_badge_matplotlib(
+                    ax, fc_str,
+                    position=fc.position,
+                    font_family=fc.font_family,
+                    font_size_px=fc.font_size,
+                    font_weight=fc.font_weight,
+                    color=fc.color,
+                    opacity=fc.opacity,
+                    margin_x=fc.margin_x,
+                    margin_y=fc.margin_y,
+                    show_background=fc.bg_enabled,
+                    bg_opacity=fc.bg_opacity,
+                    outline=True,
+                    panel_logical_w=panel_logical_w,
+                )
+            if cfg.watermark.visible and cfg.watermark.text:
+                wm = cfg.watermark
+                draw_text_badge_matplotlib(
+                    ax, wm.text,
+                    position=wm.position,
+                    font_family=wm.font_family,
+                    font_size_px=wm.font_size,
+                    font_weight='Regular',
+                    color=wm.color,
+                    opacity=wm.opacity,
+                    margin_x=wm.margin_x,
+                    margin_y=wm.margin_y,
+                    show_background=False,
+                    bg_opacity=0.0,
+                    outline=False,
+                    panel_logical_w=panel_logical_w,
+                )
     return fig
 
 
 def save_publication_figure(fig: Figure, path: str | Path, dpi: int = 300):
-    """Save composed figure to PNG, TIFF, PDF (vector annotations), or SVG (vector annotations)."""
+    """Save composed figure to PNG, TIFF, PDF (editable vector text), or SVG (editable vector text)."""
+    import matplotlib as mpl
     path = Path(path)
     ext = path.suffix.lower()
     if ext in ('.tif', '.tiff'):
@@ -312,20 +933,26 @@ def save_publication_figure(fig: Figure, path: str | Path, dpi: int = 300):
         buf = np.asarray(canvas.buffer_rgba())[:, :, :3]
         tifffile.imwrite(str(path), buf)
     else:
-        fig.savefig(str(path), dpi=dpi, facecolor=fig.get_facecolor(), bbox_inches='tight')
+        with mpl.rc_context({'svg.fonttype': 'none', 'pdf.fonttype': 42, 'ps.fonttype': 42}):
+            fig.savefig(str(path), dpi=dpi, facecolor=fig.get_facecolor(), bbox_inches='tight')
 
 
 class FigureExportDialog(QDialog):
     """Interactive scientific Figure Composer and Multi-Format Exporter (Section VIII.1–2)."""
 
     def __init__(self, layers: list, *, rois: list | None = None, insets: list | None = None,
-                 current_t: int | None = None, current_z: int | None = None, parent=None):
+                 current_t: int | None = None, current_z: int | None = None,
+                 overlay_config: OverlayConfig | None = None,
+                 current_time_s: float | None = None, total_frames: int | None = None, parent=None):
         super().__init__(parent)
         self.layers = list(layers)
         self.rois = list(rois or [])
         self.insets = list(insets or [])
         self._current_t = current_t
         self._current_z = current_z
+        self._overlay_config = overlay_config.clone() if overlay_config is not None else None
+        self._current_time_s = current_time_s
+        self._total_frames = total_frames
 
         self.setWindowTitle('Scientific Figure Export')
         self.resize(960, 620)
@@ -401,15 +1028,22 @@ class FigureExportDialog(QDialog):
         form.addRow('Resolution', self.dpi_combo)
         left.addLayout(form)
 
+        self.match_viewer_cb = QCheckBox('Match Viewer Style (Overlay Studio)')
+        self.match_viewer_cb.setChecked(self._overlay_config is not None)
+        self.match_viewer_cb.setEnabled(self._overlay_config is not None)
         self.show_labels_cb = QCheckBox('Show Channel Names')
-        self.show_labels_cb.setChecked(True)
+        self.show_labels_cb.setChecked(
+            self._overlay_config.channel_labels.visible if self._overlay_config is not None else True
+        )
         self.show_scale_cb = QCheckBox('Show Scale Bars')
-        self.show_scale_cb.setChecked(True)
+        self.show_scale_cb.setChecked(
+            self._overlay_config.scale_bar.visible if self._overlay_config is not None else True
+        )
         self.show_rois_cb = QCheckBox('Overlay ROIs')
         self.show_rois_cb.setEnabled(bool(self.rois))
         self.show_insets_cb = QCheckBox(f'Include Pinned Insets ({len(self.insets)})')
         self.show_insets_cb.setEnabled(bool(self.insets))
-        for cb in (self.show_labels_cb, self.show_scale_cb, self.show_rois_cb, self.show_insets_cb):
+        for cb in (self.match_viewer_cb, self.show_labels_cb, self.show_scale_cb, self.show_rois_cb, self.show_insets_cb):
             left.addWidget(cb)
 
         exp_row = QHBoxLayout()
@@ -441,7 +1075,7 @@ class FigureExportDialog(QDialog):
             w.valueChanged.connect(self._update_preview)
         for w in (self.bg_combo, self.letters_combo):
             w.currentIndexChanged.connect(self._update_preview)
-        for cb in (self.show_labels_cb, self.show_scale_cb, self.show_rois_cb, self.show_insets_cb):
+        for cb in (self.match_viewer_cb, self.show_labels_cb, self.show_scale_cb, self.show_rois_cb, self.show_insets_cb):
             cb.toggled.connect(self._update_preview)
         self._update_preview()
 
@@ -485,6 +1119,10 @@ class FigureExportDialog(QDialog):
             insets=self.insets,
             show_insets=self.show_insets_cb.isChecked(),
             dpi=dpi,
+            overlay_config=self._overlay_config,
+            match_viewer=self.match_viewer_cb.isChecked(),
+            frame_time_s=self._current_time_s,
+            total_frames=self._total_frames,
         )
 
     def _update_preview(self):
@@ -548,8 +1186,18 @@ def render_video_frame(
     show_rois: bool = False,
     trace_snapshot: dict | None = None,
     dpi: int = 110,
+    overlay_config: OverlayConfig | None = None,
+    match_viewer: bool = True,
+    total_frames: int | None = None,
 ) -> np.ndarray:
     """Render one composited RGB video frame (optionally with synced live trace & event markers)."""
+    use_overlay = overlay_config is not None and bool(match_viewer)
+    cfg = overlay_config.clone() if use_overlay else None
+    bg_color = cfg.panel_borders.canvas_bg if cfg is not None else '#000000'
+    border_col = cfg.panel_borders.color if cfg is not None else '#ffffff'
+    border_alpha = cfg.panel_borders.opacity if cfg is not None else 0.70
+    border_lw = (cfg.panel_borders.width if cfg.panel_borders.visible else 0.0) if cfg is not None else 0.0
+
     has_trace = bool(trace_snapshot and trace_snapshot.get('series'))
     if layout_mode == 'tiled' and len(layers) > 1:
         specs = [(channel_presentation(l)[0], channel_presentation(l)[1]) for l in layers] + [('Merge', '#ffffff')]
@@ -565,7 +1213,8 @@ def render_video_frame(
     top_h = 3.2
     fig_w = max(4.2, top_h * aspect * n_cols)
     fig_h = top_h + (2.0 if has_trace else 0.0)
-    fig = Figure(figsize=(fig_w, fig_h), dpi=dpi, facecolor='#000000')
+    panel_logical_w = max(180.0, (fig_w / max(1, n_cols)) * 96.0)
+    fig = Figure(figsize=(fig_w, fig_h), dpi=dpi, facecolor=bg_color)
     gs = fig.add_gridspec(2 if has_trace else 1, n_cols,
                           height_ratios=[top_h, 2.0] if has_trace else [top_h],
                           left=0.04, right=0.98, top=0.95, bottom=0.08 if has_trace else 0.03,
@@ -573,41 +1222,130 @@ def render_video_frame(
 
     py_um, px_um = _layer_pixel_size_um(layers[0]) if layers else (None, None)
     for col, (sname, scol) in enumerate(specs):
-        ax = fig.add_subplot(gs[0, col], facecolor='#000000')
+        ax = fig.add_subplot(gs[0, col], facecolor=bg_color)
+        is_merge = sname == 'Merge'
         rgb = render_channels_rgb(layers, t_index=frame_idx, z_index=z_index,
-                                  selected_channel_name='All' if sname == 'Merge' else sname)
+                                  selected_channel_name='All' if is_merge else sname)
         ax.imshow(rgb, interpolation='nearest')
         ax.set_xticks([])
         ax.set_yticks([])
+        for spine in ax.spines.values():
+            spine.set_visible(border_lw > 0)
+            spine.set_edgecolor(border_col)
+            spine.set_alpha(max(0.0, min(1.0, float(border_alpha))))
+            spine.set_linewidth(border_lw)
         if show_rois and rois:
+            roi_lw = cfg.roi_appearance.line_width if cfg is not None else 1.1
             for roi in rois:
                 if not roi.visible:
                     continue
                 for pts in roi.display_contours():
                     if len(pts) >= 3:
                         xy = np.column_stack([pts[:, 1], pts[:, 0]])
-                        ax.add_patch(MplPolygon(xy, closed=True, fill=False, edgecolor=roi.color, linewidth=1.1))
+                        ax.add_patch(MplPolygon(xy, closed=True, fill=False, edgecolor=roi.color,
+                                                linewidth=roi_lw))
+        if len(specs) > 1:
+            if cfg is not None and cfg.channel_labels.visible:
+                draw_channel_label_matplotlib(
+                    ax, sname, scol, cfg.channel_labels,
+                    bg_color=bg_color, panel_logical_w=panel_logical_w,
+                )
+            elif col > 0 or not show_timestamp:
+                ax.text(0.03, 0.96, sname, transform=ax.transAxes, color=scol, fontsize=9.5,
+                        fontweight='bold', va='top', ha='left',
+                        bbox={'facecolor': '#000000', 'alpha': 0.55, 'edgecolor': 'none', 'pad': 2})
         if col == 0 and show_timestamp:
-            ts = f'{time_value:.2f} {time_unit}' if time_unit == 's' else f'Frame {int(time_value)}'
-            if speed_label:
-                ts = f'{ts}  ({speed_label})'
-            ax.text(0.03, 0.96, ts, transform=ax.transAxes, color='#ffffff', fontsize=9.5,
-                    fontweight='bold', va='top', ha='left',
-                    bbox={'facecolor': '#000000', 'alpha': 0.55, 'edgecolor': 'none', 'pad': 2})
-        elif len(specs) > 1:
-            ax.text(0.03, 0.96, sname, transform=ax.transAxes, color=scol, fontsize=9.5,
-                    fontweight='bold', va='top', ha='left',
-                    bbox={'facecolor': '#000000', 'alpha': 0.55, 'edgecolor': 'none', 'pad': 2})
+            if cfg is not None:
+                ts_base = format_timestamp_text(time_value, time_unit, cfg.timestamp.format_mode)
+                ts = f'{ts_base}  ({speed_label})' if speed_label else ts_base
+                ts_pos = cfg.timestamp.position
+                # Avoid colliding with top-left channel label when tiled
+                if len(specs) > 1 and cfg.channel_labels.visible and ts_pos == cfg.channel_labels.position:
+                    ts_pos = 'top_right'
+                draw_text_badge_matplotlib(
+                    ax, ts,
+                    position=ts_pos,
+                    font_family=cfg.timestamp.font_family,
+                    font_size_px=cfg.timestamp.font_size,
+                    font_weight=cfg.timestamp.font_weight,
+                    color=cfg.timestamp.color,
+                    opacity=cfg.timestamp.opacity,
+                    margin_x=cfg.timestamp.margin_x,
+                    margin_y=cfg.timestamp.margin_y,
+                    show_background=cfg.timestamp.bg_enabled,
+                    bg_opacity=cfg.timestamp.bg_opacity,
+                    outline=True,
+                    panel_logical_w=panel_logical_w,
+                )
+            else:
+                ts = f'{time_value:.2f} {time_unit}' if time_unit == 's' else f'Frame {int(time_value)}'
+                if speed_label:
+                    ts = f'{ts}  ({speed_label})'
+                ax.text(0.03, 0.96, ts, transform=ax.transAxes, color='#ffffff', fontsize=9.5,
+                        fontweight='bold', va='top', ha='left',
+                        bbox={'facecolor': '#000000', 'alpha': 0.55, 'edgecolor': 'none', 'pad': 2})
+        if col == 0 and cfg is not None and cfg.frame_counter.visible and total_frames:
+            fc = cfg.frame_counter
+            fc_str = f'Frame {int(frame_idx) + 1} / {int(total_frames)}'
+            draw_text_badge_matplotlib(
+                ax, fc_str,
+                position=fc.position,
+                font_family=fc.font_family,
+                font_size_px=fc.font_size,
+                font_weight=fc.font_weight,
+                color=fc.color,
+                opacity=fc.opacity,
+                margin_x=fc.margin_x,
+                margin_y=fc.margin_y,
+                show_background=fc.bg_enabled,
+                bg_opacity=fc.bg_opacity,
+                outline=True,
+                panel_logical_w=panel_logical_w,
+            )
+        if col == 0 and cfg is not None and cfg.watermark.visible and cfg.watermark.text:
+            wm = cfg.watermark
+            draw_text_badge_matplotlib(
+                ax, wm.text,
+                position=wm.position,
+                font_family=wm.font_family,
+                font_size_px=wm.font_size,
+                font_weight='Regular',
+                color=wm.color,
+                opacity=wm.opacity,
+                margin_x=wm.margin_x,
+                margin_y=wm.margin_y,
+                show_background=False,
+                bg_opacity=0.0,
+                outline=False,
+                panel_logical_w=panel_logical_w,
+            )
         if show_scale_bar and px_um and px_um > 0:
-            bar_um = _nice_scale_bar_um(img_w * 0.22 * px_um)
-            bar_px = bar_um / px_um
-            x2 = img_w - max(6, img_w * 0.04)
-            x1 = x2 - bar_px
-            y = img_h - max(6, img_h * 0.05)
-            bh = max(1.5, img_h * 0.016)
-            ax.add_patch(MplRect((x1, y - bh), bar_px, bh, facecolor='#ffffff', edgecolor='none'))
-            ax.text((x1 + x2) / 2, y - bh - max(2, img_h * 0.02), _format_um(bar_um),
-                    color='#ffffff', fontsize=8, ha='center', va='bottom', fontweight='bold')
+            if cfg is not None:
+                sb_style = cfg.clone().scale_bar
+                sb_style.visible = True
+                if tile_shows_scale_bar(
+                    sname,
+                    is_merge_tile=is_merge,
+                    is_selected_tile=(col == 0),
+                    has_multiple_tiles=(len(specs) > 1),
+                    style=sb_style,
+                ):
+                    draw_scale_bar_matplotlib(
+                        ax, img_w, img_h, px_um, sb_style,
+                        panel_logical_w=panel_logical_w,
+                        channel_color=scol,
+                        rgb=rgb,
+                        dpi=dpi,
+                    )
+            else:
+                draw_scale_bar_matplotlib(
+                    ax, img_w, img_h, px_um,
+                    ScaleBarStyle(style='minimal', font_size=12.0, bar_thickness=2.5),
+                    panel_logical_w=panel_logical_w,
+                    channel_color=scol,
+                    rgb=rgb,
+                    dpi=dpi,
+                )
 
     if has_trace:
         ax_t = fig.add_subplot(gs[1, :], facecolor='#101319')
@@ -663,6 +1401,8 @@ def export_video_file(
     trace_snapshot: dict | None = None,
     progress_cb=None,
     queue_maxsize: int = 2,
+    overlay_config: OverlayConfig | None = None,
+    match_viewer: bool = True,
 ):
     """Stream time-series video frames through a bounded queue to MP4 or GIF."""
     import imageio
@@ -739,6 +1479,7 @@ def export_video_file(
                 show_timestamp=show_timestamp, time_value=t_val, time_unit=unit,
                 speed_label=speed_label, show_scale_bar=show_scale_bar,
                 rois=rois, show_rois=show_rois, trace_snapshot=trace_snapshot,
+                overlay_config=overlay_config, match_viewer=match_viewer, total_frames=n_t,
             )
             while not stop_event.is_set():
                 try:
@@ -782,12 +1523,14 @@ class VideoExportDialog(QDialog):
     """Time-series MP4 / GIF exporter with synced fluorescence trace & event markers."""
 
     def __init__(self, layers: list, *, rois: list | None = None,
-                 trace_snapshot: dict | None = None, current_z: int | None = None, parent=None):
+                 trace_snapshot: dict | None = None, current_z: int | None = None,
+                 overlay_config: OverlayConfig | None = None, parent=None):
         super().__init__(parent)
         self.layers = list(layers)
         self.rois = list(rois or [])
         self.trace_snapshot = trace_snapshot
         self._current_z = current_z
+        self._overlay_config = overlay_config.clone() if overlay_config is not None else None
 
         t_ax = _axis_index(self.layers[0], ('t', 'time')) if self.layers else None
         data0 = self.layers[0].data[0] if (self.layers and self.layers[0].multiscale) else (self.layers[0].data if self.layers else np.zeros((1, 16, 16)))
@@ -825,12 +1568,17 @@ class VideoExportDialog(QDialog):
         form.addRow('Playback FPS', self.fps_spin)
         layout.addLayout(form)
 
+        self.match_viewer_cb = QCheckBox('Match Viewer Style (Overlay Studio)')
+        self.match_viewer_cb.setChecked(self._overlay_config is not None)
+        self.match_viewer_cb.setEnabled(self._overlay_config is not None)
         self.ts_cb = QCheckBox('Show Timestamp')
         self.ts_cb.setChecked(True)
         self.speed_cb = QCheckBox('Show Playback Speed Multiplier (e.g. 5×)')
         self.speed_cb.setChecked(True)
         self.scale_cb = QCheckBox('Show Scale Bar')
-        self.scale_cb.setChecked(True)
+        self.scale_cb.setChecked(
+            self._overlay_config.scale_bar.visible if self._overlay_config is not None else True
+        )
         self.roi_cb = QCheckBox('Overlay ROIs & Contours')
         self.roi_cb.setChecked(bool(self.rois))
         self.roi_cb.setEnabled(bool(self.rois))
@@ -838,7 +1586,7 @@ class VideoExportDialog(QDialog):
         self.trace_cb = QCheckBox('Sync Live Fluorescence Curve & Event Markers')
         self.trace_cb.setChecked(has_trace)
         self.trace_cb.setEnabled(has_trace)
-        for cb in (self.ts_cb, self.speed_cb, self.scale_cb, self.roi_cb, self.trace_cb):
+        for cb in (self.match_viewer_cb, self.ts_cb, self.speed_cb, self.scale_cb, self.roi_cb, self.trace_cb):
             layout.addWidget(cb)
 
         btns = QHBoxLayout()
@@ -881,6 +1629,8 @@ class VideoExportDialog(QDialog):
                 show_rois=self.roi_cb.isChecked(),
                 trace_snapshot=self.trace_snapshot if self.trace_cb.isChecked() else None,
                 progress_cb=_cb,
+                overlay_config=self._overlay_config,
+                match_viewer=self.match_viewer_cb.isChecked(),
             )
             prog.close()
             if ok:

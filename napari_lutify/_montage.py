@@ -7,10 +7,20 @@ from sys import platform
 import numpy as np
 from napari._vispy.utils.visual import create_vispy_layer
 from napari.utils.events import disconnect_events
+from qtpy.QtGui import QColor
 from vispy.gloo import gl
 from vispy.scene import Node
 from vispy.scene.visuals import Line
 from vispy.visuals.transforms import STTransform
+
+from ._overlay_style import PanelBorderStyle
+
+
+def _rgba_tuple(hex_color: str, opacity: float) -> tuple[float, float, float, float]:
+    c = QColor(hex_color)
+    if not c.isValid():
+        c = QColor('#FFFFFF')
+    return (c.redF(), c.greenF(), c.blueF(), float(np.clip(opacity, 0.0, 1.0)))
 
 
 @dataclass
@@ -53,10 +63,11 @@ class _ChannelVisual:
         self.frame.order = 1000
         self.frame.set_gl_state('translucent', depth_test=False)
 
-    def position(self, offset, bounds, units):
+    def position(self, offset, bounds, units, *, border_rgba=(1.0, 1.0, 1.0, 0.7), border_width=1.0, border_visible=True):
         self.visual.world_units = units
         self.parent.transform = STTransform(translate=(offset[1], offset[0], 0))
-        self.frame.set_data(pos=_frame_positions(bounds + offset), color='white', width=1)
+        self.frame.set_data(pos=_frame_positions(bounds + offset), color=border_rgba, width=max(0.5, float(border_width)))
+        self.frame.visible = bool(border_visible and border_width > 0)
 
     def close(self):
         # Native visual.close disconnects layer events, but the scalar-field
@@ -83,9 +94,17 @@ class ChannelMontage:
         self.merge_frame.set_gl_state('translucent', depth_test=False)
         self.bounds = None
         self.tiles = []
+        self._border_style = PanelBorderStyle()
+        self._last_images = []
         self._attribute_count = None
         if platform == 'win32':
             self.canvas._scene_canvas.events.draw.connect(self._begin_frame, position='first')
+
+    def set_panel_style(self, style: PanelBorderStyle):
+        """Update All-mode panel borders, opacity, and inter-panel gap live."""
+        self._border_style = style
+        if self.root.visible and self._last_images:
+            self.show(self._last_images)
 
     def _begin_frame(self, event):
         # VisPy enables the attributes each shader uses, but leaves extra
@@ -105,6 +124,7 @@ class ChannelMontage:
 
     def show(self, images):
         images = list(images)
+        self._last_images = images
         if self.viewer.dims.ndisplay != 2 or not images:
             self.hide()
             return
@@ -118,12 +138,19 @@ class ChannelMontage:
             if layer not in images or len(images) == 1:
                 self.views.pop(layer).close()
 
+        bstyle = self._border_style
+        border_rgba = _rgba_tuple(bstyle.color, bstyle.opacity)
+        border_w = max(0.5, float(bstyle.width))
+        border_vis = bool(bstyle.visible and bstyle.width > 0 and bstyle.opacity > 0)
+
         combined = displayed_bounds(self.viewer, visible)
-        self.merge_frame.set_data(pos=_frame_positions(combined), color='white', width=1)
-        self.merge_frame.visible = True
+        self.merge_frame.set_data(pos=_frame_positions(combined), color=border_rgba, width=border_w)
+        self.merge_frame.visible = border_vis
         self.bounds = combined.copy()
         self.tiles = [ImageTile(visible[0] if len(images) == 1 else None, tuple(visible), combined)]
-        pitch = np.maximum(combined[1] - combined[0], 1e-12) * 1.10
+        # Scale fractional panel gap smoothly around the 8px default (8px -> ~6-10% gap)
+        gap_ratio = max(0.0, float(bstyle.gap_px)) / 100.0
+        pitch = np.maximum(combined[1] - combined[0], 1e-12) * (1.0 + max(0.0, gap_ratio))
         columns = ceil(sqrt(len(visible) + 1))
         units = self.viewer.layers.extent.units
         for layer, view in self.views.items():
@@ -136,10 +163,11 @@ class ChannelMontage:
                 view = self.views[layer]
                 offset = pitch * np.asarray(divmod(index, columns))
                 bounds = displayed_bounds(self.viewer, [layer])
-                view.position(offset, bounds, units)
+                view.position(offset, bounds, units,
+                              border_rgba=border_rgba, border_width=border_w, border_visible=border_vis)
                 self.tiles.append(ImageTile(layer, (layer,), bounds + offset, tuple(offset)))
                 view.parent.visible = True
-                view.frame.visible = True
+                view.frame.visible = border_vis
                 self.bounds[0] = np.minimum(self.bounds[0], bounds[0] + offset)
                 self.bounds[1] = np.maximum(self.bounds[1], bounds[1] + offset)
         self.root.visible = True

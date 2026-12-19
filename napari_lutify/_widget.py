@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from base64 import b64encode
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
+import html
 import json
 import os
 from os.path import abspath, normcase
@@ -28,20 +30,20 @@ from napari.utils.colormaps import Colormap
 from napari.utils.notifications import show_warning
 from napari.utils.theme import get_system_theme, get_theme
 from qtpy import QT6
-from qtpy.QtCore import QItemSelectionModel, QRectF, QSignalBlocker, QSize, Qt, QTimer
-from qtpy.QtGui import QColor, QPainter, QPalette, QPen
+from qtpy.QtCore import QBuffer, QEvent, QIODevice, QItemSelectionModel, QObject, QRectF, QSignalBlocker, QSize, Qt, QTimer
+from qtpy.QtGui import QColor, QFont, QImage, QKeySequence, QPainter, QPalette, QPen
 from qtpy.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QComboBox, QDialog, QDialogButtonBox,
     QDockWidget, QFileDialog, QFrame, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
-    QListWidget, QListWidgetItem, QMenu, QMessageBox, QPushButton, QScrollArea,
-    QSizePolicy, QStackedWidget, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
+    QListWidget, QListWidgetItem, QMenu, QMessageBox, QProgressBar, QPushButton, QScrollArea,
+    QShortcut, QSizePolicy, QStackedWidget, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
     QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from ._colocalization import ColocalizationDialog
 from ._display_tools import (
     ImagePropertiesDialog, LinkViewsDialog, MagnifierDialog, PinnedInset,
-    _axis_index, _layer_pixel_size_um, extract_2d_plane,
+    _axis_index, _layer_pixel_size_um, extract_2d_plane, render_channels_rgb,
 )
 from ._export import FigureExportDialog, VideoExportDialog, export_ome_tiff
 from ._fluorescence import make_time_sampler
@@ -53,6 +55,13 @@ from ._lut_controls import (
 from ._measurement_results import MeasurementRecord, MeasurementResults, time_range_dialog
 from ._measurements import MeasurementOverlay, SuspendedMeasurements
 from ._montage import ChannelMontage, ImageTile, displayed_bounds
+from ._overlay_studio import OverlayStudioPanel
+from ._overlay_style import (
+    OverlayConfig,
+    design_tokens,
+    load_default_overlay_config,
+    system_ui_font_family,
+)
 from ._plane_cache import invalidate_layer_planes
 from ._processing import (
     PROCESS_SPECS, ProcessDialog, ProcessingHistoryDialog, build_history_entry,
@@ -107,33 +116,119 @@ def _system_color_mode():
     return 'light' if background.lightness() >= 128 else 'dark'
 
 
+_ROLE_ACCENT_COLOR = Qt.ItemDataRole.UserRole + 10
+_ROLE_LOCKED = Qt.ItemDataRole.UserRole + 11
+_ROLE_UNSAVED = Qt.ItemDataRole.UserRole + 12
+_ROLE_IS_CURRENT = Qt.ItemDataRole.UserRole + 13
+
+
+def _layer_accent_hex(layer) -> str:
+    """Resolve a representative 2px left-bar accent color for a child layer."""
+    try:
+        if isinstance(layer, Shapes):
+            rgba = layer.edge_color[0] if len(layer.edge_color) else layer.current_edge_color
+            c = np.asarray(rgba, dtype=float).ravel()
+            if len(c) >= 3:
+                return f'#{int(round(np.clip(c[0], 0, 1) * 255)):02x}{int(round(np.clip(c[1], 0, 1) * 255)):02x}{int(round(np.clip(c[2], 0, 1) * 255)):02x}'
+        elif isinstance(layer, Points):
+            rgba = layer.face_color[0] if len(layer.face_color) else layer.current_face_color
+            c = np.asarray(rgba, dtype=float).ravel()
+            if len(c) >= 3:
+                return f'#{int(round(np.clip(c[0], 0, 1) * 255)):02x}{int(round(np.clip(c[1], 0, 1) * 255)):02x}{int(round(np.clip(c[2], 0, 1) * 255)):02x}'
+        elif isinstance(layer, Labels):
+            return '#38BDF8'
+        elif isinstance(layer, Image):
+            return channel_presentation(layer)[1]
+    except Exception:
+        pass
+    return '#93D4FF'
+
+
 class _VisibilityDelegate(QStyledItemDelegate):
-    """Use a dot in the standard tree checkbox to indicate a visible layer."""
+    """Enhanced file-tree delegate: dot visibility toggle, 2px child color bar, connector, lock & unsaved markers."""
 
     def paint(self, painter, option, index):
         item = QStyleOptionViewItem(option)
         self.initStyleOption(item, index)
-        if not item.features & QStyleOptionViewItem.ViewItemFeature.HasCheckIndicator:
-            super().paint(painter, option, index)
-            return
-        style = item.widget.style()
-        box = style.subElementRect(QStyle.SubElement.SE_ItemViewItemCheckIndicator, item, item.widget)
-        visible = item.checkState == Qt.CheckState.Checked
-        item.checkState = Qt.CheckState.Unchecked
-        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, item, painter, item.widget)
+        is_child = index.parent().isValid()
+        is_current = bool(index.data(_ROLE_IS_CURRENT))
+        is_locked = bool(index.data(_ROLE_LOCKED))
+        is_unsaved = bool(index.data(_ROLE_UNSAVED))
+        accent_hex = index.data(_ROLE_ACCENT_COLOR)
+
+        if not is_child and is_current:
+            item.font.setWeight(QFont.Weight.DemiBold)
+
+        has_check = bool(item.features & QStyleOptionViewItem.ViewItemFeature.HasCheckIndicator)
+        if not has_check:
+            super().paint(painter, item, index)
+        else:
+            style = item.widget.style()
+            box = style.subElementRect(QStyle.SubElement.SE_ItemViewItemCheckIndicator, item, item.widget)
+            visible = item.checkState == Qt.CheckState.Checked
+            item.checkState = Qt.CheckState.Unchecked
+            style.drawControl(QStyle.ControlElement.CE_ItemViewItem, item, painter, item.widget)
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            ink = item.palette.color(QPalette.ColorRole.Text)
+            border = item.palette.color(QPalette.ColorRole.Text)
+            border.setAlpha(145)
+            painter.setPen(QPen(border, 1))
+            painter.setBrush(item.palette.color(QPalette.ColorRole.Base))
+            painter.drawRoundedRect(QRectF(box).adjusted(0.5, 0.5, -0.5, -0.5), 3, 3)
+            if visible:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(ink)
+                painter.drawEllipse(box.center(), 3, 3)
+            painter.restore()
+
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        ink = item.palette.color(QPalette.ColorRole.Text)
-        border = item.palette.color(QPalette.ColorRole.Text)
-        border.setAlpha(145)
-        painter.setPen(QPen(border, 1))
-        painter.setBrush(item.palette.color(QPalette.ColorRole.Base))
-        painter.drawRoundedRect(QRectF(box).adjusted(0.5, 0.5, -0.5, -0.5), 3, 3)
-        if visible:
+        r = QRectF(option.rect)
+        if is_child:
+            # Subtle low-contrast vertical tree connector line on the far left
+            conn_col = item.palette.color(QPalette.ColorRole.Text)
+            conn_col.setAlpha(42)
+            painter.setPen(QPen(conn_col, 1.0))
+            cx = max(2.0, r.left() - 8.0)
+            painter.drawLine(int(round(cx)), int(round(r.top())), int(round(cx)), int(round(r.bottom())))
+            # 2px left color stripe matching child layer's display color
+            if accent_hex:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(str(accent_hex)))
+                painter.drawRoundedRect(QRectF(r.left() + 1.0, r.top() + 4.0, 2.2, max(6.0, r.height() - 8.0)), 1.0, 1.0)
+            # Crisp native lock icon on right side of locked child layers
+            if is_locked:
+                ink_hex = item.palette.color(QPalette.ColorRole.Text).name()
+                pm = tool_icon('lock', ink_hex, 12).pixmap(12, 12)
+                lx = int(round(r.right() - 16.0))
+                ly = int(round(r.center().y() - 6.0))
+                painter.drawPixmap(lx, ly, pm)
+        elif is_unsaved:
+            # Unsaved dot indicator on the right edge of column 0
+            is_dark = item.palette.color(QPalette.ColorRole.Base).lightness() < 128
+            dot_col = QColor('#93D4FF' if is_dark else '#005C9F')
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(ink)
-            painter.drawEllipse(box.center(), 3, 3)
+            painter.setBrush(dot_col)
+            painter.drawEllipse(QRectF(r.right() - 11.0, r.center().y() - 3.0, 6.0, 6.0))
         painter.restore()
+
+
+class _ImmersiveEdgeWatcher(QObject):
+    """Detects mouse proximity to the bottom edge of the canvas during Immersive Viewing Mode."""
+
+    def __init__(self, browser: 'NapariLutify'):
+        super().__init__(browser)
+        self._browser = browser
+
+    def eventFilter(self, obj, event):
+        if self._browser._immersive_active:
+            etype = event.type()
+            if etype == QEvent.Type.MouseMove:
+                self._browser._handle_immersive_pointer(obj, event)
+            elif etype == QEvent.Type.Leave and obj in (self._browser.channel_bar, self._browser._qt_viewer.dims):
+                self._browser._schedule_immersive_hide()
+        return False
 
 
 @dataclass
@@ -208,9 +303,19 @@ class NapariLutify(QWidget):
         self._child_items = {}
         self._preview_layer = None
         self._custom_menus: list[QMenu] = []
+        self._added_view_actions: list = []
         self._status_readout: QLabel | None = None
         self._magnifier: MagnifierDialog | None = None
         self.pinned_insets: list[PinnedInset] = []
+        self.overlay_config: OverlayConfig = load_default_overlay_config()
+        self._overlay_studio: OverlayStudioPanel | None = None
+        self._overlay_studio_dock: QtViewerDockWidget | None = None
+        self._overlay_studio_docked: bool = False
+        self._immersive_active: bool = False
+        self._immersive_snapshot: dict = {}
+        self._immersive_shortcuts: list = []
+        self._immersive_watcher: _ImmersiveEdgeWatcher | None = None
+        self._file_tooltip_cache: dict = {}
         self._project_path: Path | None = None
         self._project_notes: str = ''
         self._dirty: bool = False
@@ -251,6 +356,9 @@ class NapariLutify(QWidget):
         self._autosave_timer = QTimer(self)
         self._autosave_timer.setInterval(60_000)
         self._autosave_timer.timeout.connect(self._run_autosave)
+        self._immersive_hide_timer = QTimer(self)
+        self._immersive_hide_timer.setSingleShot(True)
+        self._immersive_hide_timer.timeout.connect(self._hide_immersive_bottom_bars)
 
         self.setObjectName('napariLutifyPanel')
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
@@ -334,6 +442,13 @@ class NapariLutify(QWidget):
         self._toolbar_separator.setFixedHeight(1)
         panel.addWidget(self._toolbar_separator)
         panel.addSpacing(8)
+
+        self._load_progress = QProgressBar(self)
+        self._load_progress.setObjectName('lutifyLoadProgress')
+        self._load_progress.setFixedHeight(3)
+        self._load_progress.setTextVisible(False)
+        self._load_progress.hide()
+        panel.addWidget(self._load_progress)
 
         self.file_list = QTreeWidget()
         self.file_list.setAccessibleName('Open image files and child layers')
@@ -484,6 +599,7 @@ class NapariLutify(QWidget):
         if not self._dirty:
             self._dirty = True
             self._update_dock_title()
+            self._sync_file_tree()
 
     def _update_dock_title(self):
         dock = self._dock()
@@ -582,6 +698,12 @@ class NapariLutify(QWidget):
             canvas_layout.insertWidget(canvas_layout.indexOf(qt_viewer.dims) + 1, self.time_trace_panel)
         self.viewer.canvas.grid.enabled = False
         self._montage = ChannelMontage(qt_viewer)
+        self._montage.set_panel_style(self.overlay_config.panel_borders)
+        try:
+            self._orig_canvas_bgcolor = qt_viewer.canvas._scene_canvas.bgcolor
+        except Exception:
+            self._orig_canvas_bgcolor = None
+        self._apply_canvas_background()
         self._native_scale_bar_visible = self.viewer.canvas.overlays.scale_bar.visible
         self.viewer.canvas.overlays.scale_bar.visible = False
         for layer in self.viewer.layers:
@@ -593,6 +715,7 @@ class NapariLutify(QWidget):
         self._measurements = MeasurementOverlay(
             qt_viewer.canvas, self.viewer, settings.measurements,
             self.measurement_tools, settings_host=self._settings_host,
+            overlay_config=self.overlay_config,
         )
         suspended = getattr(qt_viewer, '_lutify_measurements', None)
         if suspended is not None:
@@ -608,6 +731,10 @@ class NapariLutify(QWidget):
         self._measurements.crop_requested.connect(self._handle_crop)
         self._measurements.brush_tool_requested.connect(self._activate_brush_mode)
         self._measurements.eyedropper_sampled.connect(self._handle_eyedropper)
+        self._measurements.overlay_studio_requested.connect(self.open_overlay_studio)
+        self._measurements.overlay_config_changed.connect(self._on_overlay_config_changed)
+        self._measurements.immersive_mode_requested.connect(self.toggle_immersive_mode)
+        self._install_immersive_support()
 
         self._install_menus()
         self._install_status_bar()
@@ -700,10 +827,20 @@ class NapariLutify(QWidget):
         ana_menu.addAction('Link Views (Multi-File Comparison)…', self._open_link_views)
         ana_menu.addAction('Magnifier & Pixel Inspector', self._open_magnifier)
         ana_menu.addSeparator()
+        ana_menu.addAction('Overlay Studio…', lambda: self.open_overlay_studio('scale_bar'))
+        ana_menu.addAction('Immersive Viewing Mode (Ctrl+Shift+F)', self.toggle_immersive_mode)
+        ana_menu.addSeparator()
         ana_menu.addAction('Set Measurements…', self._open_set_measurements)
         ana_menu.addAction('Measure ROIs', lambda: self._measure_rois(self.roi_manager.selected_or_visible_ids()))
         main_menu.insertMenu(before, ana_menu)
         self._custom_menus.append(ana_menu)
+
+        view_menu = getattr(self.viewer.window, 'view_menu', None)
+        if view_menu is not None:
+            sep = view_menu.addSeparator()
+            act_studio = view_menu.addAction('Overlay Studio…', lambda: self.open_overlay_studio('scale_bar'))
+            act_imm = view_menu.addAction('Immersive Viewing Mode (Ctrl+Shift+F)', self.toggle_immersive_mode)
+            self._added_view_actions.extend([sep, act_studio, act_imm])
 
         # Export Menu
         exp_menu = QMenu('Export', main_menu)
@@ -722,6 +859,12 @@ class NapariLutify(QWidget):
                 main_menu.removeAction(menu.menuAction())
                 menu.deleteLater()
         self._custom_menus.clear()
+        view_menu = getattr(self.viewer.window, 'view_menu', None)
+        if view_menu is not None:
+            for act in self._added_view_actions:
+                view_menu.removeAction(act)
+                act.deleteLater()
+        self._added_view_actions.clear()
 
     def _install_status_bar(self):
         sb = self._main_window.statusBar() if hasattr(self, '_main_window') and self._main_window else None
@@ -789,6 +932,10 @@ class NapariLutify(QWidget):
         t_val, _ = self._current_t_z()
         if t_val is not None and self.time_trace_panel.isVisible():
             self.time_trace_panel.set_current_frame(t_val)
+        if hasattr(self, '_measurements'):
+            self._measurements.schedule()
+        if self._overlay_studio is not None and self._overlay_studio.isVisible():
+            self._update_overlay_studio_preview()
 
     def _on_playback_settled(self):
         if not self._running or not hasattr(self, '_qt_viewer'):
@@ -1562,9 +1709,33 @@ class NapariLutify(QWidget):
             return
         t_val, z_val = self._current_t_z()
         rois = self.roi_model.rois_for_scene(self._scene_key)
-        dlg = FigureExportDialog(scene.images, rois=rois, insets=self.pinned_insets,
-                                 current_t=t_val, current_z=z_val, parent=self)
+        time_s, total_f = self._current_time_and_total(scene.images[0], t_val)
+        dlg = FigureExportDialog(
+            scene.images, rois=rois, insets=self.pinned_insets,
+            current_t=t_val, current_z=z_val,
+            overlay_config=self.overlay_config,
+            current_time_s=time_s,
+            total_frames=total_f,
+            parent=self,
+        )
         dlg.exec()
+
+    def _current_time_and_total(self, ref_layer, t_val: int | None) -> tuple[float | None, int | None]:
+        t_ax = _axis_index(ref_layer, ('t', 'time'))
+        if t_ax is None:
+            return None, None
+        raw = ref_layer.data[0] if ref_layer.multiscale else ref_layer.data
+        total = int(raw.shape[t_ax])
+        if t_val is None:
+            return None, total
+        try:
+            from ._reader import get_frame_timestamps
+            times, unit = get_frame_timestamps(ref_layer, total)
+            if unit == 's' and 0 <= t_val < len(times):
+                return float(times[t_val]), total
+        except Exception:
+            pass
+        return float(t_val), total
 
     def _export_current_ome_tiff(self):
         scene = self._scene
@@ -1586,8 +1757,290 @@ class NapariLutify(QWidget):
         _, z_val = self._current_t_z()
         rois = self.roi_model.rois_for_scene(self._scene_key)
         snap = self.time_trace_panel.get_snapshot_for_video()
-        dlg = VideoExportDialog(scene.images, rois=rois, trace_snapshot=snap, current_z=z_val, parent=self)
+        dlg = VideoExportDialog(
+            scene.images, rois=rois, trace_snapshot=snap, current_z=z_val,
+            overlay_config=self.overlay_config, parent=self,
+        )
         dlg.exec()
+
+    # -----------------------------------------------------------------------
+    # Overlay Studio & Immersive Viewing Mode (Sections I–XI)
+    # -----------------------------------------------------------------------
+
+    def _is_dark_ui(self) -> bool:
+        try:
+            theme = get_theme(self.viewer.theme)
+            return QColor(theme.background.as_hex()).lightness() < 128
+        except Exception:
+            return True
+
+    def _apply_canvas_background(self):
+        if not self._running or not hasattr(self, '_qt_viewer'):
+            return
+        try:
+            bg = self.overlay_config.panel_borders.canvas_bg or '#000000'
+            self._qt_viewer.canvas._scene_canvas.bgcolor = bg
+        except Exception:
+            pass
+
+    def _apply_overlay_config_to_workspace(self, cfg: OverlayConfig, *, sync_studio: bool = True, sync_measurements: bool = True):
+        self.overlay_config = cfg
+        if self._running:
+            if hasattr(self, '_montage'):
+                self._montage.set_panel_style(cfg.panel_borders)
+            self._apply_canvas_background()
+            if sync_measurements and hasattr(self, '_measurements'):
+                self._measurements.set_overlay_config(cfg, sync_setting=True)
+            if self._scene is not None:
+                self._build_channel_bar(self._scene.images)
+        if sync_studio and self._overlay_studio is not None:
+            self._overlay_studio.set_config(cfg, record_history=False, emit_signal=False)
+
+    def _on_overlay_config_changed(self, cfg: OverlayConfig):
+        self._apply_overlay_config_to_workspace(cfg, sync_studio=True, sync_measurements=False)
+        self._mark_dirty()
+
+    def _on_studio_config_changed(self, cfg: OverlayConfig):
+        self._apply_overlay_config_to_workspace(cfg, sync_studio=False, sync_measurements=True)
+        self._mark_dirty()
+
+    def _update_overlay_studio_preview(self):
+        if self._overlay_studio is None or not self._running:
+            return
+        scene = self._scene
+        if scene is None or not scene.images:
+            self._overlay_studio.update_preview_context(
+                bg_image=None, um_per_px=0.109, channel_color='#FFFFFF', local_luminance=0.08,
+            )
+            return
+        t_val, z_val = self._current_t_z()
+        active_ch = scene.channel
+        local_lum = 0.08
+        try:
+            sel_name = channel_presentation(active_ch)[0] if active_ch is not None else 'All'
+            rgb = render_channels_rgb(scene.images, t_index=t_val, z_index=z_val, selected_channel_name=sel_name, dims=self.viewer.dims)
+            h, w = rgb.shape[:2]
+            # Extract real bottom-right corner patch from current image for live preview backdrop
+            crop_h = max(32, min(h, int(round(h * 0.42))))
+            crop_w = max(64, min(w, int(round(w * 0.62))))
+            patch = np.ascontiguousarray(rgb[h - crop_h:h, w - crop_w:w])
+            p_norm = patch.astype(float) / 255.0
+            local_lum = float(np.mean(0.2126 * p_norm[..., 0] + 0.7152 * p_norm[..., 1] + 0.0722 * p_norm[..., 2]))
+            qimg = QImage(patch.data, patch.shape[1], patch.shape[0], patch.shape[1] * 3, QImage.Format.Format_RGB888).copy()
+        except Exception:
+            qimg = None
+        ref = active_ch or scene.images[0]
+        _, px_um = _layer_pixel_size_um(ref)
+        ch_color = channel_presentation(active_ch)[1] if active_ch is not None else '#FFFFFF'
+        zoom_factor = max(0.1, float(getattr(self.viewer.scene.camera, 'zoom', 1.0) or 1.0))
+        eff_um_per_screen_px = (px_um / zoom_factor) if (px_um and px_um > 0) else 0.109
+        self._overlay_studio.update_preview_context(
+            bg_image=qimg,
+            um_per_px=eff_um_per_screen_px,
+            channel_color=ch_color,
+            local_luminance=local_lum,
+        )
+
+    def open_overlay_studio(self, section: str = 'scale_bar'):
+        """Open the non-modal floating/dockable Overlay Studio inspector focused on `section`."""
+        if not self._running:
+            return
+        if self._overlay_studio is None:
+            self._overlay_studio = OverlayStudioPanel(self.overlay_config, parent=self._main_window)
+            self._overlay_studio.setWindowFlags(
+                Qt.WindowType.Tool | Qt.WindowType.WindowTitleHint | Qt.WindowType.WindowCloseButtonHint
+            )
+            self._overlay_studio.config_changed.connect(self._on_studio_config_changed)
+            self._overlay_studio.dock_toggle_requested.connect(self._toggle_overlay_studio_dock)
+            self._overlay_studio.close_requested.connect(self._on_overlay_studio_closed)
+            self._overlay_studio.apply_theme(is_dark=self._is_dark_ui())
+        else:
+            self._overlay_studio.set_config(self.overlay_config, record_history=False, emit_signal=False)
+            self._overlay_studio.apply_theme(is_dark=self._is_dark_ui())
+
+        self._update_overlay_studio_preview()
+        self._overlay_studio.focus_section(section or 'scale_bar')
+
+        if self._overlay_studio_docked and self._overlay_studio_dock is not None:
+            self._overlay_studio_dock.show()
+            self._overlay_studio_dock.raise_()
+        else:
+            # Position neatly at the right edge of the canvas
+            try:
+                canvas_w = self._qt_viewer.canvas.native
+                top_right = canvas_w.mapToGlobal(canvas_w.rect().topRight())
+                studio_w = self._overlay_studio.width() or 342
+                studio_h = min(max(520, canvas_w.height() - 32), 780)
+                self._overlay_studio.resize(studio_w, studio_h)
+                self._overlay_studio.move(max(12, top_right.x() - studio_w - 14), max(24, top_right.y() + 14))
+            except Exception:
+                pass
+            self._overlay_studio.show()
+            self._overlay_studio.raise_()
+
+    def _toggle_overlay_studio_dock(self):
+        if not self._running or self._overlay_studio is None:
+            return
+        if not self._overlay_studio_docked:
+            self._overlay_studio.hide()
+            self._overlay_studio.setWindowFlags(Qt.WindowType.Widget)
+            self._overlay_studio_dock = QtViewerDockWidget(
+                self._qt_viewer, self._overlay_studio, name='Overlay Studio',
+                area='right', allowed_areas=['left', 'right'], close_btn=True,
+                object_name='napari-lutify-overlay-studio', add_vertical_stretch=False,
+            )
+            self._main_window.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self._overlay_studio_dock)
+            self._overlay_studio_dock.show()
+            self._overlay_studio.show()
+            self._overlay_studio_docked = True
+            self._overlay_studio.set_docked_state(True)
+        else:
+            dock = self._overlay_studio_dock
+            self._overlay_studio_dock = None
+            self._overlay_studio_docked = False
+            self._overlay_studio.set_docked_state(False)
+            if dock is not None:
+                self._overlay_studio.setParent(self._main_window)
+                self._main_window.removeDockWidget(dock)
+                dock.deleteLater()
+            self._overlay_studio.setWindowFlags(
+                Qt.WindowType.Tool | Qt.WindowType.WindowTitleHint | Qt.WindowType.WindowCloseButtonHint
+            )
+            self.open_overlay_studio('scale_bar')
+
+    def _on_overlay_studio_closed(self):
+        if self._overlay_studio_docked and self._overlay_studio_dock is not None:
+            self._overlay_studio_dock.hide()
+
+    def _install_immersive_support(self):
+        if not hasattr(self, '_main_window') or self._main_window is None:
+            return
+        for seq in ('Ctrl+Shift+F', 'F11'):
+            sc = QShortcut(QKeySequence(seq), self._main_window)
+            sc.setContext(Qt.ShortcutContext.WindowShortcut)
+            sc.activated.connect(self.toggle_immersive_mode)
+            self._immersive_shortcuts.append(sc)
+        self._immersive_watcher = _ImmersiveEdgeWatcher(self)
+        self._qt_viewer.canvas.native.installEventFilter(self._immersive_watcher)
+        self.channel_bar.installEventFilter(self._immersive_watcher)
+        self._qt_viewer.dims.installEventFilter(self._immersive_watcher)
+
+    def _remove_immersive_support(self):
+        if self._immersive_active:
+            self.set_immersive_mode(False)
+        self._immersive_hide_timer.stop()
+        if self._immersive_watcher is not None:
+            try:
+                self._qt_viewer.canvas.native.removeEventFilter(self._immersive_watcher)
+                self.channel_bar.removeEventFilter(self._immersive_watcher)
+                self._qt_viewer.dims.removeEventFilter(self._immersive_watcher)
+            except Exception:
+                pass
+            self._immersive_watcher = None
+        for sc in self._immersive_shortcuts:
+            try:
+                sc.setEnabled(False)
+                sc.deleteLater()
+            except Exception:
+                pass
+        self._immersive_shortcuts.clear()
+
+    @property
+    def immersive_mode(self) -> bool:
+        return bool(self._immersive_active)
+
+    def toggle_immersive_mode(self):
+        self.set_immersive_mode(not self._immersive_active)
+
+    def set_immersive_mode(self, enabled: bool):
+        """Toggle Immersive Viewing Mode: hide chrome & docks, float bottom bar on hover."""
+        if not self._running or not hasattr(self, '_main_window') or self._main_window is None:
+            return
+        enabled = bool(enabled)
+        if enabled == self._immersive_active:
+            return
+        dock = self._dock()
+        menu_bar = self._main_window.menuBar()
+        status_bar = self._main_window.statusBar()
+        if enabled:
+            self._immersive_active = True
+            self._immersive_snapshot = {
+                'dock': dock.isVisible() if dock is not None else True,
+                'controls': self._controls_dock.isVisible() if hasattr(self, '_controls_dock') and self._controls_dock is not None else True,
+                'studio_dock': self._overlay_studio_dock.isVisible() if self._overlay_studio_dock is not None else False,
+                'studio_float': self._overlay_studio.isVisible() if (self._overlay_studio is not None and not self._overlay_studio_docked) else False,
+                'menu_bar': menu_bar.isVisible() if menu_bar is not None else True,
+                'status_bar': status_bar.isVisible() if status_bar is not None else True,
+                'channel_bar': self.channel_bar.isVisible(),
+                'dims': self._qt_viewer.dims.isVisible(),
+                'trace': self.time_trace_panel.isVisible(),
+            }
+            if dock is not None:
+                dock.hide()
+            if hasattr(self, '_controls_dock') and self._controls_dock is not None:
+                self._controls_dock.hide()
+            if self._overlay_studio_dock is not None:
+                self._overlay_studio_dock.hide()
+            if self._overlay_studio is not None and not self._overlay_studio_docked:
+                self._overlay_studio.hide()
+            if menu_bar is not None:
+                menu_bar.hide()
+            if status_bar is not None:
+                status_bar.hide()
+            self.time_trace_panel.hide()
+            self.channel_bar.hide()
+            self._qt_viewer.dims.hide()
+        else:
+            self._immersive_hide_timer.stop()
+            snap = dict(self._immersive_snapshot)
+            self._immersive_snapshot.clear()
+            self._immersive_active = False
+            if dock is not None and snap.get('dock', True):
+                dock.show()
+            if hasattr(self, '_controls_dock') and self._controls_dock is not None and snap.get('controls', True):
+                self._controls_dock.show()
+            if self._overlay_studio_dock is not None and snap.get('studio_dock', False):
+                self._overlay_studio_dock.show()
+            if self._overlay_studio is not None and not self._overlay_studio_docked and snap.get('studio_float', False):
+                self._overlay_studio.show()
+            if menu_bar is not None and snap.get('menu_bar', True):
+                menu_bar.show()
+            if status_bar is not None and snap.get('status_bar', True):
+                status_bar.show()
+            self.channel_bar.setVisible(bool(snap.get('channel_bar', False) and self._scene is not None and self._scene.images))
+            self._qt_viewer.dims.setVisible(bool(snap.get('dims', True)))
+            self.time_trace_panel.setVisible(bool(snap.get('trace', False)))
+        if hasattr(self, '_measurements'):
+            self._measurements.schedule()
+
+    def _handle_immersive_pointer(self, obj, event):
+        if not self._immersive_active:
+            return
+        if obj in (self.channel_bar, self._qt_viewer.dims):
+            self._immersive_hide_timer.stop()
+            return
+        native = self._qt_viewer.canvas.native
+        pt = event.position() if hasattr(event, 'position') else event.pos()
+        h = max(1, native.height())
+        if pt.y() >= h - 56:
+            self._immersive_hide_timer.stop()
+            if self._scene is not None and self._scene.images:
+                self.channel_bar.show()
+            if self._immersive_snapshot.get('dims', True):
+                self._qt_viewer.dims.show()
+        elif pt.y() < h - 96 and (self.channel_bar.isVisible() or self._qt_viewer.dims.isVisible()):
+            if not self._immersive_hide_timer.isActive():
+                self._immersive_hide_timer.start(800)
+
+    def _schedule_immersive_hide(self):
+        if self._immersive_active and not self._immersive_hide_timer.isActive():
+            self._immersive_hide_timer.start(800)
+
+    def _hide_immersive_bottom_bars(self):
+        if not self._immersive_active:
+            return
+        self.channel_bar.hide()
+        self._qt_viewer.dims.hide()
 
     # -----------------------------------------------------------------------
     # Project Save, Load, Auto-Save & Crash Recovery (Section IX)
@@ -1667,6 +2120,7 @@ class NapariLutify(QWidget):
             record_recent_project(saved)
             self._dirty = False
             self._update_dock_title()
+            self._sync_file_tree()
         except Exception as exc:
             QMessageBox.warning(self, 'Save Project Failed', str(exc))
 
@@ -1694,6 +2148,9 @@ class NapariLutify(QWidget):
 
         if manifest.get('measurements_config'):
             self.roi_model.config = SetMeasurementsConfig.from_dict(manifest['measurements_config'])
+        if isinstance(manifest.get('overlay_config'), dict):
+            restored_overlay = OverlayConfig.from_dict(manifest['overlay_config'])
+            self._apply_overlay_config_to_workspace(restored_overlay, sync_studio=True, sync_measurements=True)
         self._project_notes = str(manifest.get('notes', ''))
         if manifest.get('experimental_events') is not None:
             self.time_trace_panel.set_events([ExperimentalEvent.from_dict(e) for e in manifest.get('experimental_events', [])])
@@ -1835,6 +2292,7 @@ class NapariLutify(QWidget):
         self._last_load_missing_assets = list(missing_assets)
         self._partial_recovery = bool(missing_assets)
         self._update_dock_title()
+        self._sync_file_tree()
         self.roi_manager.refresh()
         self._sync_roi_overlays()
         if missing_assets and not silent:
@@ -2410,29 +2868,26 @@ class NapariLutify(QWidget):
     def _sync_appearance(self, event=None):
         theme = get_theme(self.viewer.theme)
         is_dark = QColor(theme.background.as_hex()).lightness() < 128
-        if is_dark:
-            panel_bg = '#202124'
-            btn_bg = '#2C2F35'
-            btn_hover = '#393D44'
-            btn_border = '#3C4048'
-            text_hex = '#E8EAED'
-            icon_hex = '#D8DCE2'
-            sep_hex = '#33363C'
-            focus_hex = '#93D4FF'
-        else:
-            panel_bg = '#FBFBFC'
-            btn_bg = '#FFFFFF'
-            btn_hover = '#E8EBEF'
-            btn_border = '#D6DAE0'
-            text_hex = '#202226'
-            icon_hex = '#24272D'
-            sep_hex = '#E1E4E8'
-            focus_hex = '#005C9F'
+        tok = design_tokens(is_dark=is_dark)
+        ui_font = system_ui_font_family()
+        panel_bg = tok['bg_main']
+        btn_bg = tok['bg_secondary'] if is_dark else tok['bg_input']
+        btn_hover = tok['bg_hover']
+        btn_border = tok['divider']
+        text_hex = tok['text_primary']
+        icon_hex = '#D8DCE2' if is_dark else '#24272D'
+        sep_hex = tok['divider']
+        focus_hex = tok['accent']
+        sel_bg = tok['bg_selected']
 
         self.open_button.setIcon(tool_icon('folder_open', icon_hex, 16))
         self.appearance_icon_button.setIcon(tool_icon('theme_auto', icon_hex, 18))
         self.setStyleSheet(f'''
-            QWidget#napariLutifyPanel {{ background: {panel_bg}; }}
+            QWidget#napariLutifyPanel {{
+                background: {panel_bg};
+                font-family: "{ui_font}";
+                font-size: 13px;
+            }}
             QPushButton#lutifyOpenImages {{
                 background: {btn_bg};
                 color: {text_hex};
@@ -2467,11 +2922,68 @@ class NapariLutify(QWidget):
                 max-height: 1px;
                 min-height: 1px;
             }}
+            QProgressBar#lutifyLoadProgress {{
+                background: transparent;
+                border: none;
+                border-radius: 1px;
+            }}
+            QProgressBar#lutifyLoadProgress::chunk {{
+                background: {focus_hex};
+                border-radius: 1px;
+            }}
+            QTreeWidget::item:selected {{
+                background: {sel_bg};
+                color: {text_hex};
+            }}
+            QTreeWidget::item:hover:!selected {{
+                background: {btn_hover};
+            }}
         ''')
+        if self._overlay_studio is not None:
+            self._overlay_studio.apply_theme(is_dark=is_dark)
         self._refresh_file_tree()
         if self._scene is not None:
             self._build_channel_bar(self._scene.images)
             self.channel_controls.set_layers(self._scene.images, retained=self._membership)
+
+    def _build_file_tooltip(self, key, group: _FileGroup) -> str:
+        """Build a rich HTML tooltip with full path, dimensions, and cached thumbnail."""
+        cache_key = (key, group.active_scene, len(group.scene.images) if group.scene else 0)
+        cached = self._file_tooltip_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        path_txt = html.escape(str(group.path or group.name))
+        scene = group.scene
+        if scene is None or not scene.images:
+            self._file_tooltip_cache[cache_key] = path_txt
+            return path_txt
+        try:
+            ref = scene.images[0]
+            raw = ref.data[0] if ref.multiscale else ref.data
+            shape_txt = ' × '.join(str(int(s)) for s in raw.shape)
+            rgb = render_channels_rgb(scene.images, t_index=0, z_index=0)
+            h, w = rgb.shape[:2]
+            step = max(1, max(h, w) // 112)
+            thumb = np.ascontiguousarray(rgb[::step, ::step])
+            qimg = QImage(thumb.data, thumb.shape[1], thumb.shape[0], thumb.shape[1] * 3, QImage.Format.Format_RGB888).copy()
+            if qimg.width() > 112 or qimg.height() > 112:
+                qimg = qimg.scaled(112, 112, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            buf = QBuffer()
+            buf.open(QIODevice.OpenModeFlag.WriteOnly)
+            qimg.save(buf, 'PNG')
+            b64 = b64encode(bytes(buf.data())).decode('ascii')
+            tip = (
+                f'<div style="padding:2px;">'
+                f'<img src="data:image/png;base64,{b64}"/><br/>'
+                f'<b>{html.escape(group.name)}</b><br/>'
+                f'<span style="font-size:11px;color:#A5AEBB;">{shape_txt} · {len(scene.images)} ch</span><br/>'
+                f'<span style="font-size:11px;color:#A5AEBB;">{path_txt}</span>'
+                f'</div>'
+            )
+        except Exception:
+            tip = path_txt
+        self._file_tooltip_cache[cache_key] = tip
+        return tip
 
     def _refresh_file_tree(self):
         rows = []
@@ -2502,7 +3014,7 @@ class NapariLutify(QWidget):
                 for key, name, can_create, _ in rows:
                     item = QTreeWidgetItem(self.file_list, [name])
                     item.setData(0, Qt.ItemDataRole.UserRole, key)
-                    item.setToolTip(0, self._groups[key].path or name)
+                    item.setToolTip(0, self._build_file_tooltip(key, self._groups[key]))
                     item.setSizeHint(0, QSize(0, 30))
                     item.setChildIndicatorPolicy(QTreeWidgetItem.ChildIndicatorPolicy.ShowIndicator)
                     self._file_items[key] = item
@@ -2548,6 +3060,8 @@ class NapariLutify(QWidget):
                     title = f'{layer_name} · {series_name}' if series_name else layer_name
                     child = QTreeWidgetItem(item, [title])
                     child.setData(0, Qt.ItemDataRole.UserRole, layer)
+                    child.setData(0, _ROLE_ACCENT_COLOR, _layer_accent_hex(layer))
+                    child.setData(0, _ROLE_LOCKED, bool(getattr(layer, 'locked', False)))
                     child.setToolTip(0, title)
                     child.setSizeHint(0, QSize(0, 25))
                     self._child_items[layer] = child
@@ -2559,9 +3073,14 @@ class NapariLutify(QWidget):
             for key, item in self._file_items.items():
                 if key in self._groups:
                     item.setExpanded(self._groups[key].expanded)
+                    item.setData(0, _ROLE_IS_CURRENT, key == self._current)
+                    has_unsaved = bool(self._dirty and key == self._current)
+                    item.setData(0, _ROLE_UNSAVED, has_unsaved)
             for layer, item in self._child_items.items():
                 visible = self._visibility.get(layer, layer.visible)
                 item.setCheckState(0, Qt.CheckState.Checked if visible else Qt.CheckState.Unchecked)
+                item.setData(0, _ROLE_ACCENT_COLOR, _layer_accent_hex(layer))
+                item.setData(0, _ROLE_LOCKED, bool(getattr(layer, 'locked', False)))
             selected = [item for layer, item in self._child_items.items()
                         if layer in self.viewer.layers.selection and item.parent().isExpanded()]
             if not selected and self._current in self._file_items:
@@ -2575,6 +3094,7 @@ class NapariLutify(QWidget):
                     item.setSelected(False)
             for item in selected:
                 item.setSelected(True)
+        self.file_list.viewport().update()
 
     def _remember_file_expansion(self, item):
         self._groups[item.data(0, Qt.ItemDataRole.UserRole)].expanded = item.isExpanded()
@@ -2596,8 +3116,10 @@ class NapariLutify(QWidget):
         if self._scene.channel not in images:
             self._scene.channel = None
         self._add_channel_button('All', None, get_theme(self.viewer.theme).text.as_hex())
+        custom_aliases = self.overlay_config.channel_labels.custom_names
         for layer, (name, color) in channel_presentations(images).items():
-            self._add_channel_button(name, layer, readable_channel_color(color, self.palette()))
+            display_name = custom_aliases.get(name, name)
+            self._add_channel_button(display_name, layer, readable_channel_color(color, self.palette()))
         self._strip_layout.addStretch(1)
 
     def _add_channel_button(self, name, layer, color):
@@ -2607,11 +3129,12 @@ class NapariLutify(QWidget):
         button.setCheckable(True)
         button.setChecked(layer is self._channel)
         button.setToolTip('Merged and tiled channels' if layer is None else (layer.metadata.get('channel_original_name') or layer.name))
+        tok = design_tokens(is_dark=self._is_dark_ui())
         button.setStyleSheet(f'''
             QToolButton#lutifyChannelTab {{ color: {color}; font-weight: 600; padding: 4px 13px;
-                border: 1px solid transparent; border-radius: 7px; }}
-            QToolButton#lutifyChannelTab:hover {{ background: palette(mid); }}
-            QToolButton#lutifyChannelTab:checked {{ background: palette(alternate-base); border-color: palette(midlight); }}
+                background: transparent; border: 1px solid transparent; border-radius: 6px; }}
+            QToolButton#lutifyChannelTab:hover {{ background: {tok['bg_hover']}; }}
+            QToolButton#lutifyChannelTab:checked {{ background: {tok['bg_selected']}; border-color: {tok['accent_border']}; }}
         ''')
         button.clicked.connect(lambda _checked=False: self._select_channel(layer))
         self._buttons.addButton(button)
@@ -3006,6 +3529,8 @@ class NapariLutify(QWidget):
         self._measurements.set_view(scene, tiles)
         if fit or (not keep_camera and was_montage != self._montage.root.visible):
             self._fit()
+        if self._overlay_studio is not None and self._overlay_studio.isVisible():
+            self._update_overlay_studio_preview()
 
     def _fit(self):
         layers = [layer for layer in self.viewer.layers if layer.visible]
@@ -3040,31 +3565,44 @@ class NapariLutify(QWidget):
 
     def open_paths(self, paths):
         self._file_selection_timer.stop()
+        path_list = list(paths)
         failures = []
         last_key = None
         if self._running and not self._refresh_timer.isActive():
             self._capture_view()
-        for raw_path in paths:
-            path = str(raw_path)
-            if Path(path).suffix.lower() == '.lutify':
-                self.load_project(path)
-                continue
-            key = normcase(abspath(path))
-            try:
-                if key not in self._groups:
-                    if get_reader(path) is not None:
-                        with layer_source(path=path, reader_plugin=PLUGIN_NAME):
-                            layers = [Layer.create(data, options, kind) for data, options, kind in read_microscopy(path)]
-                        for layer in layers:
-                            self._register(layer)
-                    elif Path(path).suffix.lower() in {'.png', '.jpg', '.jpeg', '.bmp', '.gif', '.npy'}:
-                        self.viewer.open(path, plugin='napari')
-                    else:
-                        self.viewer.open(path, plugin=None)
-                if key in self._groups:
-                    last_key = key
-            except Exception as error:
-                failures.append(f'{Path(path).name}\n{error}')
+        if path_list and hasattr(self, '_load_progress'):
+            self._load_progress.setRange(0, len(path_list))
+            self._load_progress.setValue(0)
+            self._load_progress.show()
+            self._load_progress.repaint()
+        try:
+            for idx, raw_path in enumerate(path_list):
+                path = str(raw_path)
+                if Path(path).suffix.lower() == '.lutify':
+                    self.load_project(path)
+                    continue
+                key = normcase(abspath(path))
+                try:
+                    if key not in self._groups:
+                        if get_reader(path) is not None:
+                            with layer_source(path=path, reader_plugin=PLUGIN_NAME):
+                                layers = [Layer.create(data, options, kind) for data, options, kind in read_microscopy(path)]
+                            for layer in layers:
+                                self._register(layer)
+                        elif Path(path).suffix.lower() in {'.png', '.jpg', '.jpeg', '.bmp', '.gif', '.npy'}:
+                            self.viewer.open(path, plugin='napari')
+                        else:
+                            self.viewer.open(path, plugin=None)
+                    if key in self._groups:
+                        last_key = key
+                except Exception as error:
+                    failures.append(f'{Path(path).name}\n{error}')
+                if hasattr(self, '_load_progress'):
+                    self._load_progress.setValue(idx + 1)
+                    self._load_progress.repaint()
+        finally:
+            if hasattr(self, '_load_progress'):
+                self._load_progress.hide()
         if last_key is not None and self._running:
             self._pending = (last_key, self._groups[last_key].active_scene)
             self._refresh_files()
@@ -3115,6 +3653,8 @@ class NapariLutify(QWidget):
             self._refresh_ui()
 
     def _stop_if_closed(self):
+        if self._immersive_active:
+            return
         dock = self._dock()
         if self._running and (dock is None or dock.isHidden()):
             self._stop()
@@ -3128,6 +3668,24 @@ class NapariLutify(QWidget):
     def _stop(self):
         if not self._running:
             return
+        self._remove_immersive_support()
+        if self._overlay_studio_dock is not None:
+            try:
+                self._overlay_studio_dock.hide()
+                self._main_window.removeDockWidget(self._overlay_studio_dock)
+                self._overlay_studio_dock.deleteLater()
+            except Exception:
+                pass
+            self._overlay_studio_dock = None
+            self._overlay_studio_docked = False
+        if self._overlay_studio is not None:
+            try:
+                self._overlay_studio.close()
+                self._overlay_studio.deleteLater()
+            except Exception:
+                pass
+            self._overlay_studio = None
+        self._file_tooltip_cache.clear()
         self._running = False
         self._autosave_timer.stop()
         self._autosave_cancelled = True
@@ -3167,6 +3725,11 @@ class NapariLutify(QWidget):
         self._qt_viewer._lutify_measurements = SuspendedMeasurements(self.viewer.layers, self._measurements)
         self._measurements.close()
         self._montage.close()
+        if getattr(self, '_orig_canvas_bgcolor', None) is not None:
+            try:
+                self._qt_viewer.canvas._scene_canvas.bgcolor = self._orig_canvas_bgcolor
+            except Exception:
+                pass
         self.viewer.canvas.overlays.scale_bar.visible = self._native_scale_bar_visible
         self._native_controls.setWidget(self._editing_page.takeWidget())
         self._controls_dock.hide()

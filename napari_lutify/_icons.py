@@ -163,6 +163,48 @@ _CUSTOM_SVGS: dict[str, str] = {
         '<circle cx="9.5" cy="12" r="5.5"/><circle cx="14.5" cy="12" r="5.5"/>'
         '</svg>'
     ),
+    'lock': (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" '
+        'stroke="{color}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">'
+        '<rect x="5" y="11" width="14" height="9" rx="2"/>'
+        '<path d="M8 11V7a4 4 0 0 1 8 0v4"/>'
+        '</svg>'
+    ),
+    'link': (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" '
+        'stroke="{color}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">'
+        '<path d="M10 13a5 5 0 0 0 7.07 0l2.83-2.83a5 5 0 0 0-7.07-7.07L11 4.93"/>'
+        '<path d="M14 11a5 5 0 0 0-7.07 0L4.1 13.83a5 5 0 1 0 7.07 7.07L13 19.07"/>'
+        '</svg>'
+    ),
+    'pin': (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" '
+        'stroke="{color}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">'
+        '<path d="M9 4h6l-1 5 3 3v2H7v-2l3-3-1-5z"/>'
+        '<path d="M12 14v7"/>'
+        '</svg>'
+    ),
+    'sliders': (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" '
+        'stroke="{color}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">'
+        '<path d="M4 6h16"/><circle cx="9" cy="6" r="2" fill="{color}"/>'
+        '<path d="M4 12h16"/><circle cx="15" cy="12" r="2" fill="{color}"/>'
+        '<path d="M4 18h16"/><circle cx="11" cy="18" r="2" fill="{color}"/>'
+        '</svg>'
+    ),
+    'fullscreen': (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" '
+        'stroke="{color}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">'
+        '<path d="M4 9V4h5"/><path d="M20 9V4h-5"/>'
+        '<path d="M4 15v5h5"/><path d="M20 15v5h-5"/>'
+        '</svg>'
+    ),
+    'close': (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" '
+        'stroke="{color}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">'
+        '<path d="M6 6l12 12"/><path d="M18 6l-12 12"/>'
+        '</svg>'
+    ),
 }
 
 # 5x5 right triangle positioned exactly 4 px from right and 4 px from bottom inside a 14x14 hit box.

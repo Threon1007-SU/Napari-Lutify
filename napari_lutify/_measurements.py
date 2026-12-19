@@ -15,18 +15,37 @@ from napari.utils.theme import get_theme
 from qtpy.QtCore import QEvent, QObject, QPoint, QPointF, QSize, Qt, QTimer, Signal
 from qtpy.QtGui import QColor, QPainterPath, QPolygonF
 from qtpy.QtWidgets import (
-    QAbstractButton, QApplication, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
-    QFormLayout, QGridLayout, QHBoxLayout, QInputDialog, QMenu, QSizePolicy, QSpinBox,
-    QToolButton, QWidget,
+    QAbstractButton, QApplication, QColorDialog, QComboBox, QDialog, QDialogButtonBox,
+    QDoubleSpinBox, QFormLayout, QGridLayout, QHBoxLayout, QInputDialog, QMenu, QSizePolicy,
+    QSpinBox, QToolButton, QToolTip, QWidget,
 )
 from skimage.measure import find_contours
 from skimage.segmentation import flood
 from vispy.scene import Node
 from vispy.scene.visuals import Line
 
+from ._display_tools import _axis_index, _layer_pixel_size_um, extract_2d_plane
 from ._fluorescence import ProfileDialog, _region, area_samples, channel_means, line_profile, mean_label
 from ._icons import corner_badge_icon, stateful_tool_icon, tool_icon
-from ._reader import PLUGIN_NAME, lutify_metadata
+from ._lut_controls import channel_presentation
+from ._overlay_hud import (
+    CanvasOverlayHUD, ChannelLabelHandle, HoverInfoData, MeasurementHUDItem, ScaleBarHandle,
+)
+from ._overlay_style import (
+    BUILTIN_PRESETS,
+    COLOR_MODES,
+    POSITIONS_9,
+    SCALE_BAR_STYLES,
+    OverlayConfig,
+    choose_scale_bar_length,
+    format_timestamp_text,
+    load_default_overlay_config,
+    resolve_scale_bar_colors,
+    resolve_scale_bar_metrics,
+    save_default_overlay_config,
+    tile_shows_scale_bar,
+)
+from ._reader import PLUGIN_NAME, get_frame_timestamps, lutify_metadata
 
 
 _SELECT_MODES = {
@@ -540,15 +559,20 @@ class _Mark:
             visual.order = order
             visual.set_gl_state('translucent', depth_test=False)
 
-    def set_data(self, segments, label, label_pos, angle=0, *, selected=False, custom_color=None):
+    def set_data(self, segments, label, label_pos, angle=0, *, selected=False, custom_color=None,
+                 line_width=2.0, hud_renders_text=True):
         color = _SELECTION_COLOR if selected else (custom_color or 'white')
-        self.outline.set_data(pos=segments, width=5 if selected else 4)
-        self.line.set_data(pos=segments, color=color, width=3 if selected else 2)
+        base_w = max(1.0, float(line_width))
+        w = (base_w + 1.0) if selected else base_w
+        self.outline.set_data(pos=segments, width=w + 2.0)
+        self.line.set_data(pos=segments, color=color, width=w)
         self.text.text = self.shadow.text = label
         self.text.color = color
         self.text.rotation = self.shadow.rotation = angle
         self.text.pos = label_pos
         self.shadow.pos = label_pos + (1, 1)
+        self.text.visible = not hud_renders_text
+        self.shadow.visible = not hud_renders_text
 
 
 class SuspendedMeasurements:
@@ -592,12 +616,29 @@ class MeasurementOverlay(QObject):
     crop_requested = Signal(object, bool)              # ((y0, y1, x0, x1), is_batch)
     brush_tool_requested = Signal(str)                 # 'paint' | 'erase' | 'fill'
     eyedropper_sampled = Signal(object, object, str)   # (measured_tile, point_yx, mode)
+    overlay_studio_requested = Signal(str)             # section key ('scale_bar', 'channel_labels', ...)
+    overlay_config_changed = Signal(object)            # OverlayConfig
+    immersive_mode_requested = Signal()
 
-    def __init__(self, canvas, viewer, settings, toolbar, settings_host=None):
+    def __init__(self, canvas, viewer, settings, toolbar, settings_host=None, overlay_config: OverlayConfig | None = None):
         super().__init__(toolbar)
         self.canvas = canvas
         self.viewer = viewer
         self.settings = settings
+        self.overlay_config: OverlayConfig = (overlay_config or load_default_overlay_config()).clone()
+        self.overlay_config.scale_bar.visible = bool(settings.show_scale_bars)
+        self._auto_contrast_cache: dict[object, str] = {}
+        self._bar_drag = None
+        self._cursor_screen_pos: np.ndarray | None = None
+        self._last_hover_payload = None
+        self._hover_dwell_timer = QTimer(self)
+        self._hover_dwell_timer.setSingleShot(True)
+        self._hover_dwell_timer.timeout.connect(self._show_hover_hud_from_last)
+        self._closed = False
+        self.hud = CanvasOverlayHUD(canvas.native)
+        self.hud.destroyed.connect(self._on_hud_destroyed)
+        self.hud.show()
+        self.hud.raise_()
         self.scene = None
         self._displayed = ()
         self.tiles = {}
@@ -718,7 +759,7 @@ class MeasurementOverlay(QObject):
         self.options.setObjectName('lutifyMeasurementSettings')
         self.options.setFixedSize(_TOOL_BUTTON_HEIGHT, _TOOL_BUTTON_HEIGHT)
         self.options.setIconSize(QSize(_TOOL_ICON_SIZE, _TOOL_ICON_SIZE))
-        self.options.setToolTip('Measurement Settings')
+        self.options.setToolTip('View & Measurement Settings')
         self.options.setAccessibleName('Measurement Settings')
         self.options.setCursor(Qt.CursorShape.PointingHandCursor)
         self.options.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -730,8 +771,17 @@ class MeasurementOverlay(QObject):
         self.menu.destroyed.connect(self._stop_updates)
         self.options.setMenu(self.menu)
         self.options.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.undo_action = self.menu.addAction('Undo Measurement Change', self.undo)
-        self.clear_action = self.menu.addAction('Clear Measurements', self.clear)
+
+        # Expanded View & Measurement Settings (§2 Entry 3)
+        self.studio_action = self.menu.addAction('Overlay Studio…', lambda: self.overlay_studio_requested.emit('scale_bar'))
+        self.menu.addSeparator()
+        self.menu.addAction('Scale Bar…', lambda: self.overlay_studio_requested.emit('scale_bar'))
+        self.menu.addAction('Measurement Style…', lambda: self.overlay_studio_requested.emit('measurement_labels'))
+        self.menu.addAction('ROI Appearance…', lambda: self.overlay_studio_requested.emit('roi_appearance'))
+        self.menu.addAction('Channel Labels…', lambda: self.overlay_studio_requested.emit('channel_labels'))
+        self.menu.addAction('Panel Borders…', lambda: self.overlay_studio_requested.emit('panel_borders'))
+        self.menu.addAction('Grid && Guides…', lambda: self.overlay_studio_requested.emit('grid'))
+        self.menu.addAction('Immersive View (Ctrl+Shift+F)', self.immersive_mode_requested.emit)
         self.menu.addSeparator()
         self.bar_action = self.menu.addAction('Show Scale Bars')
         self.bar_action.setCheckable(True)
@@ -743,15 +793,19 @@ class MeasurementOverlay(QObject):
             action.setCheckable(True)
             action.triggered.connect(lambda _checked=False, mode=units: self._set_units(mode))
             self.unit_actions[units] = action
+        self.menu.addSeparator()
+        self.undo_action = self.menu.addAction('Undo Measurement Change', self.undo)
+        self.clear_action = self.menu.addAction('Clear Measurements', self.clear)
+
         self._events = (
             canvas._scene_canvas.events.resize,
             viewer.scene.camera.events.zoom,
             viewer.scene.camera.events.center,
             viewer.scene.camera.events.orientation,
-            settings.events.show_scale_bars,
         )
         for event in self._events:
             event.connect(self.schedule)
+        settings.events.show_scale_bars.connect(self._on_show_scale_bars_setting, until=self.destroyed)
         settings.events.ruler_units.connect(self._units_changed, until=self.destroyed)
         viewer.events.theme.connect(self._sync_tool_icons)
         viewer.dims.events.point.connect(self._slice_changed)
@@ -1108,10 +1162,239 @@ class MeasurementOverlay(QObject):
             self._endpoint_edit = None
         self.schedule()
 
-    def eventFilter(self, watched, event):
+    def set_overlay_config(self, cfg: OverlayConfig, *, sync_setting: bool = True):
+        """Apply updated OverlayConfig live to the canvas HUD, measurements, and ROIs."""
+        self.overlay_config = cfg.clone()
+        if not self.overlay_config.scale_bar.lock_color:
+            self._auto_contrast_cache.clear()
+        if sync_setting and bool(self.settings.show_scale_bars) != bool(self.overlay_config.scale_bar.visible):
+            self.settings.show_scale_bars = bool(self.overlay_config.scale_bar.visible)
+        self.schedule()
+
+    def _on_show_scale_bars_setting(self, event=None):
         if not self._menu_alive:
+            return
+        vis = bool(self.settings.show_scale_bars)
+        if self.overlay_config.scale_bar.visible != vis:
+            self.overlay_config.scale_bar.visible = vis
+            self.overlay_config_changed.emit(self.overlay_config.clone())
+        self.schedule()
+
+    def _on_hud_destroyed(self, *_args):
+        self.hud = None
+
+    def _hud_alive(self) -> bool:
+        if self._closed or self.hud is None:
+            return False
+        try:
+            _ = self.hud.size()
+            return True
+        except RuntimeError:
+            self.hud = None
+            return False
+
+    def _hit_scale_bar(self, pos: np.ndarray) -> ScaleBarHandle | None:
+        if not self._hud_alive():
+            return None
+        pt = QPointF(float(pos[0]), float(pos[1]))
+        for handle in reversed(self.hud.bar_handles):
+            if handle.rect.adjusted(-4, -4, 4, 4).contains(pt):
+                return handle
+        return None
+
+    def _hit_channel_label(self, pos: np.ndarray) -> ChannelLabelHandle | None:
+        if not self._hud_alive():
+            return None
+        pt = QPointF(float(pos[0]), float(pos[1]))
+        for handle in reversed(self.hud.channel_handles):
+            if handle.rect.adjusted(-2, -2, 2, 2).contains(pt):
+                return handle
+        return None
+
+    def _show_scale_bar_context_menu(self, handle: ScaleBarHandle, global_pos: QPoint):
+        """Dedicated right-click Scale Bar context menu matching §2 Entry 2."""
+        sb = self.overlay_config.scale_bar
+        menu = QMenu(self.canvas.native)
+        menu.addAction('Edit Scale Bar…', lambda: self.overlay_studio_requested.emit('scale_bar'))
+        menu.addSeparator()
+
+        style_m = menu.addMenu('Style')
+        for key, title in SCALE_BAR_STYLES:
+            act = style_m.addAction(title)
+            act.setCheckable(True)
+            act.setChecked(sb.style == key)
+            act.triggered.connect(lambda _c=False, k=key: self._quick_sb_style(k))
+
+        pos_m = menu.addMenu('Position')
+        for pkey in POSITIONS_9:
+            act = pos_m.addAction(pkey.replace('_', ' ').title())
+            act.setCheckable(True)
+            act.setChecked(sb.position == pkey and sb.custom_offset_frac is None)
+            act.triggered.connect(lambda _c=False, k=pkey: self._quick_sb_position(k))
+
+        col_m = menu.addMenu('Color')
+        for ckey, ctitle in COLOR_MODES:
+            act = col_m.addAction(ctitle)
+            act.setCheckable(True)
+            act.setChecked(sb.color_mode == ckey)
+            act.triggered.connect(lambda _c=False, k=ckey: self._quick_sb_color(k))
+
+        len_m = menu.addMenu('Length')
+        auto_act = len_m.addAction('Auto')
+        auto_act.setCheckable(True)
+        auto_act.setChecked(sb.length_mode != 'fixed')
+        auto_act.triggered.connect(lambda: self._quick_sb_length('auto', sb.fixed_length))
+        len_m.addSeparator()
+        for val in (1, 2, 5, 10, 20, 50, 100):
+            act = len_m.addAction(f'{val} µm')
+            act.setCheckable(True)
+            act.setChecked(sb.length_mode == 'fixed' and sb.fixed_unit == 'µm' and abs(sb.fixed_length - val) < 1e-6)
+            act.triggered.connect(lambda _c=False, v=float(val): self._quick_sb_length('fixed', v, 'µm'))
+        len_m.addSeparator()
+        len_m.addAction('Custom Fixed Length…', self._quick_sb_custom_length)
+
+        menu.addSeparator()
+        for title, attr in (
+            ('Show Label', 'show_label'),
+            ('Show Unit', 'show_unit'),
+            ('Show End Ticks', 'end_ticks'),
+            ('Lock Position', 'lock_position'),
+        ):
+            act = menu.addAction(title)
+            act.setCheckable(True)
+            act.setChecked(bool(getattr(sb, attr)))
+            act.triggered.connect(lambda checked, a=attr: self._quick_sb_toggle(a, checked))
+
+        menu.addSeparator()
+        menu.addAction('Apply to All Panels', self._quick_sb_apply_all)
+        menu.addAction('Save as Default', self._quick_sb_save_default)
+        menu.addAction('Reset to Default', self._quick_sb_reset)
+        menu.addSeparator()
+        menu.addAction('Hide Scale Bar', lambda: self._quick_sb_toggle('visible', False))
+        self._exec_context_menu(menu, global_pos)
+
+    def _exec_context_menu(self, menu: QMenu, global_pos: QPoint):
+        return menu.exec(global_pos)
+
+    def _commit_quick_overlay(self):
+        self.settings.show_scale_bars = bool(self.overlay_config.scale_bar.visible)
+        self.overlay_config_changed.emit(self.overlay_config.clone())
+        self.schedule()
+
+    def _quick_sb_style(self, key: str):
+        self.overlay_config.scale_bar.apply_style_template(key)
+        self._commit_quick_overlay()
+
+    def _quick_sb_position(self, pos_key: str):
+        self.overlay_config.scale_bar.position = pos_key
+        self.overlay_config.scale_bar.custom_offset_frac = None
+        self._commit_quick_overlay()
+
+    def _quick_sb_color(self, color_mode: str):
+        if color_mode == 'custom':
+            c = QColorDialog.getColor(QColor(self.overlay_config.scale_bar.bar_color), self.canvas.native, 'Scale Bar Color')
+            if not c.isValid():
+                return
+            self.overlay_config.scale_bar.bar_color = c.name().upper()
+        self.overlay_config.scale_bar.color_mode = color_mode
+        self._commit_quick_overlay()
+
+    def _quick_sb_length(self, mode: str, val: float, unit: str = 'µm'):
+        self.overlay_config.scale_bar.length_mode = mode
+        if mode == 'fixed':
+            self.overlay_config.scale_bar.fixed_length = float(val)
+            self.overlay_config.scale_bar.fixed_unit = unit
+        self._commit_quick_overlay()
+
+    def _quick_sb_custom_length(self):
+        val, ok = QInputDialog.getDouble(
+            self.canvas.native.window(), 'Fixed Scale Bar Length', 'Physical length (µm):',
+            self.overlay_config.scale_bar.fixed_length, 0.01, 100000.0, 2,
+        )
+        if ok:
+            self._quick_sb_length('fixed', val, 'µm')
+
+    def _quick_sb_toggle(self, attr: str, checked: bool):
+        setattr(self.overlay_config.scale_bar, attr, bool(checked))
+        self._commit_quick_overlay()
+
+    def _quick_sb_apply_all(self):
+        self.overlay_config.scale_bar.visibility_scope = 'all'
+        self.overlay_config.scale_bar.link_style = True
+        self.overlay_config.scale_bar.link_position = True
+        self._commit_quick_overlay()
+
+    def _quick_sb_save_default(self):
+        save_default_overlay_config(self.overlay_config)
+
+    def _quick_sb_reset(self):
+        self.overlay_config = BUILTIN_PRESETS['Lutify Default'].clone()
+        self._commit_quick_overlay()
+
+    def _rename_channel_label(self, handle: ChannelLabelHandle):
+        """Edit channel display alias (e.g. GFP, mCherry, DAPI) while keeping original metadata."""
+        new_name, ok = QInputDialog.getText(
+            self.canvas.native.window(),
+            'Edit Channel Display Label',
+            f'Display name for "{handle.original_key}" (leave empty to restore default):',
+            text=handle.display_name,
+        )
+        if not ok:
+            return
+        clean = new_name.strip()
+        if clean:
+            self.overlay_config.channel_labels.custom_names[handle.original_key] = clean
+        else:
+            self.overlay_config.channel_labels.custom_names.pop(handle.original_key, None)
+        self.overlay_config_changed.emit(self.overlay_config.clone())
+        self.schedule()
+
+    def _show_hover_hud_from_last(self):
+        if not self._hud_alive():
+            return
+        if not self._menu_alive or self._last_hover_payload is None:
+            self.hud.set_hover_info(None)
+            return
+        pos, key, measured, data_pt = self._last_hover_payload
+        layers = list(measured.tile.layers)
+        if not layers:
+            self.hud.set_hover_info(None)
+            return
+        y, x = float(data_pt[0]), float(data_pt[1])
+        py_um, px_um = _layer_pixel_size_um(layers[0])
+        if py_um and px_um:
+            coord_lines = [('X', f'{x * px_um:.1f} µm'), ('Y', f'{y * py_um:.1f} µm')]
+        else:
+            coord_lines = [('X', f'{x:.1f} px'), ('Y', f'{y:.1f} px')]
+        iy, ix = int(round(y)), int(round(x))
+        rows = []
+        for layer in layers[:6]:
+            cname, ccol = channel_presentation(layer)
+            alias = self.overlay_config.channel_labels.custom_names.get(cname, cname)
+            plane = extract_2d_plane(layer, dims=self.viewer.dims)
+            if getattr(layer, 'rgb', False) and plane.ndim == 3:
+                plane = plane[..., :3].mean(axis=-1)
+            if 0 <= iy < plane.shape[0] and 0 <= ix < plane.shape[1]:
+                val = float(plane[iy, ix])
+                fmt = f'{int(round(val)):,}' if abs(val - round(val)) < 1e-4 and abs(val) < 1e9 else f'{val:,.4g}'
+                rows.append((ccol, alias, fmt))
+        self.hud.set_hover_info(HoverInfoData(QPointF(float(pos[0]), float(pos[1])), coord_lines, rows))
+
+    def eventFilter(self, watched, event):
+        if not self._menu_alive or not self._hud_alive():
             return False
         kind = event.type()
+        if kind == QEvent.Type.Resize:
+            try:
+                self.hud.resize(self.canvas.native.size())
+            except RuntimeError:
+                self.hud = None
+                return False
+            self.schedule()
+        if kind == QEvent.Type.Leave:
+            self._hover_dwell_timer.stop()
+            self._last_hover_payload = None
+            self.hud.set_hover_info(None)
         if (kind == QEvent.Type.ShortcutOverride and event.key() == Qt.Key.Key_Delete
                 and event.modifiers() == Qt.KeyboardModifier.NoModifier):
             if self._owns_delete_key or (self.selection_enabled and self._trace_tile(self.selected_trace) is not None):
@@ -1123,13 +1406,115 @@ class MeasurementOverlay(QObject):
             self._pan_key = self._owns_delete_key = False
             self._gesture = None
             self._endpoint_edit = None
+            self._bar_drag = None
+            self._hover_dwell_timer.stop()
+            self.hud.set_snap_guides([])
+            self.hud.set_hover_info(None)
             self.schedule()
+
+        # Scale bar free dragging (when unlocked or Alt+dragged)
+        if self._bar_drag is not None:
+            if kind == QEvent.Type.MouseMove:
+                pos = self._mouse_position(event)
+                bar, start_pos, start_tl = self._bar_drag
+                l, t, r, b = bar.tile_rect
+                bw, bh = bar.rect.width(), bar.rect.height()
+                nx = start_tl.x() + (pos[0] - start_pos[0])
+                ny = start_tl.y() + (pos[1] - start_pos[1])
+                guides = []
+                if self.overlay_config.scale_bar.snap_to_edge:
+                    mx = float(bar.metrics.margin_x_px)
+                    my = float(bar.metrics.margin_y_px)
+                    snap_r = 9.0
+                    for target_x, gx in ((l + mx, l + mx), ((l + r - bw) / 2.0, (l + r) / 2.0), (r - mx - bw, r - mx)):
+                        if abs(nx - target_x) <= snap_r:
+                            nx = target_x
+                            guides.append((QPointF(gx, t), QPointF(gx, b)))
+                            break
+                    for target_y, gy in ((t + my, t + my), ((t + b - bh) / 2.0, (t + b) / 2.0), (b - my - bh, b - my)):
+                        if abs(ny - target_y) <= snap_r:
+                            ny = target_y
+                            guides.append((QPointF(l, gy), QPointF(r, gy)))
+                            break
+                span_x = max(1.0, (r - l) - bw)
+                span_y = max(1.0, (b - t) - bh)
+                fx = float(np.clip((nx - l) / span_x, 0.0, 1.0))
+                fy = float(np.clip((ny - t) / span_y, 0.0, 1.0))
+                self.overlay_config.scale_bar.custom_offset_frac = (fx, fy)
+                self.hud.set_snap_guides(guides)
+                self.schedule()
+                return True
+            if kind == QEvent.Type.MouseButtonRelease:
+                self._bar_drag = None
+                self.hud.set_snap_guides([])
+                self.overlay_config_changed.emit(self.overlay_config.clone())
+                return True
+
+        # Entry 2: Right-click Scale Bar -> dedicated context menu
+        if kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.RightButton:
+            pos = self._mouse_position(event)
+            bar = self._hit_scale_bar(pos)
+            if bar is not None:
+                gp = self.canvas.native.mapToGlobal(QPoint(int(round(pos[0])), int(round(pos[1]))))
+                self._show_scale_bar_context_menu(bar, gp)
+                return True
+
+        # Entry 1: Double-click Scale Bar -> open Overlay Studio focused on Scale Bar
+        if kind == QEvent.Type.MouseButtonDblClick and event.button() == Qt.MouseButton.LeftButton:
+            pos = self._mouse_position(event)
+            bar = self._hit_scale_bar(pos)
+            if bar is not None:
+                self.overlay_studio_requested.emit('scale_bar')
+                return True
+            clbl = self._hit_channel_label(pos)
+            if clbl is not None:
+                self._rename_channel_label(clbl)
+                return True
+
+        # Left-click Scale Bar (drag when unlocked or Alt-held) or Channel Label (solo)
+        if kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+            pos = self._mouse_position(event)
+            bar = self._hit_scale_bar(pos)
+            if bar is not None and (not self.overlay_config.scale_bar.lock_position
+                                    or bool(event.modifiers() & Qt.KeyboardModifier.AltModifier)):
+                self._bar_drag = (bar, pos.copy(), bar.rect.topLeft())
+                return True
+            if self.active_tool is None and len(self.tiles) > 1:
+                clbl = self._hit_channel_label(pos)
+                if clbl is not None and clbl.tile_key is not None:
+                    self.tile_requested.emit(clbl.tile_key, None)
+                    return True
+
         if kind == QEvent.Type.MouseMove and self.tiles:
             pos = self._mouse_position(event)
+            self._cursor_screen_pos = pos
+            if self.overlay_config.crosshair.visible and self.overlay_config.crosshair.mode == 'cursor':
+                self.schedule()
+            bar = self._hit_scale_bar(pos)
+            if bar is not None and not bar.comp.display_text:
+                gp = self.canvas.native.mapToGlobal(QPoint(int(round(pos[0])), int(round(pos[1]))))
+                QToolTip.showText(gp, f'Scale Bar: {bar.comp.full_label}', self.canvas.native)
             hit = self._image_position(pos)
             if hit is not None:
                 key, measured, data_pt = hit
+                self._last_hover_payload = (pos.copy(), key, measured, data_pt)
                 self.cursor_hovered.emit(key, data_pt, measured.reference.to_world(data_pt))
+                hh = self.overlay_config.hover_hud
+                alt_held = bool(QApplication.keyboardModifiers() & Qt.KeyboardModifier.AltModifier)
+                if alt_held and hh.alt_hold_enabled:
+                    self._hover_dwell_timer.stop()
+                    self._show_hover_hud_from_last()
+                elif hh.enabled_on_dwell:
+                    self.hud.set_hover_info(None)
+                    self._hover_dwell_timer.start(max(100, int(hh.dwell_ms)))
+                else:
+                    self._hover_dwell_timer.stop()
+                    self.hud.set_hover_info(None)
+            else:
+                self._last_hover_payload = None
+                self._hover_dwell_timer.stop()
+                self.hud.set_hover_info(None)
+
         if (kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick)
                 and len(self.tiles) > 1 and not self._pan_key and self.active_tool is None
                 and event.button() == Qt.MouseButton.LeftButton):
@@ -1171,6 +1556,13 @@ class MeasurementOverlay(QObject):
     def _key_event(self, event):
         pressed = event.type() == QEvent.Type.KeyPress
         key = event.key()
+        if key == Qt.Key.Key_Alt and not event.isAutoRepeat():
+            hh = self.overlay_config.hover_hud
+            if pressed and hh.alt_hold_enabled and self._last_hover_payload is not None:
+                self._show_hover_hud_from_last()
+            elif not pressed and not hh.enabled_on_dwell:
+                self.hud.set_hover_info(None)
+            return False
         if key == Qt.Key.Key_Space and not event.isAutoRepeat():
             self._pan_key = pressed and event.modifiers() == Qt.KeyboardModifier.NoModifier
         elif key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and pressed and self.active_tool in _POLYLINE_TOOLS and self.pending is not None:
@@ -1718,24 +2110,205 @@ class MeasurementOverlay(QObject):
     def _project(transform, world):
         return transform.map(np.asarray(world)[..., ::-1])[..., :2]
 
-    def _scale_bar_data(self, transform, measured):
+    def _tile_screen_rect(self, transform, measured) -> tuple[float, float, float, float] | None:
         projected = self._project(transform, measured.tile.bounds)
-        left, top = np.maximum(projected.min(axis=0), 0)
-        right, bottom = np.minimum(projected.max(axis=0), self.canvas._scene_canvas.size)
-        if right - left < 60 or bottom - top < 32:
+        cw, ch = self.canvas._scene_canvas.size
+        left, top = np.maximum(projected.min(axis=0), 0.0)
+        right, bottom = np.minimum(projected.max(axis=0), (float(cw), float(ch)))
+        if right - left < 36.0 or bottom - top < 24.0:
             return None
-        right -= 12
-        bottom -= 11
-        world = transform.imap(np.array([[right, bottom], [right + 1, bottom]]))[:, :2][:, ::-1]
-        micrometers_per_pixel = measured.physical_length(world[1] - world[0])
-        if not micrometers_per_pixel or not np.isfinite(micrometers_per_pixel):
+        return float(left), float(top), float(right), float(bottom)
+
+    def _sample_tile_corner_luminance(self, measured, style) -> float:
+        """Estimate normalized [0..1] display brightness near the scale bar anchor for Auto Contrast."""
+        try:
+            layers = list(measured.tile.layers)
+            if not layers:
+                return 0.0
+            pos = str(style.position).lower()
+            accum = 0.0
+            for layer in layers:
+                if not getattr(layer, 'visible', True):
+                    continue
+                plane = extract_2d_plane(layer, dims=self.viewer.dims)
+                if getattr(layer, 'rgb', False) and plane.ndim == 3:
+                    plane = plane[..., :3].mean(axis=-1)
+                h, w = plane.shape[:2]
+                y0, y1 = (0, max(1, h // 5)) if pos.startswith('top') else (
+                    (max(0, h - max(1, h // 5)), h) if pos.startswith('bottom') else (h // 3, max(h // 3 + 1, 2 * h // 3))
+                )
+                x0, x1 = (0, max(1, w // 4)) if pos.endswith('left') else (
+                    (max(0, w - max(1, w // 4)), w) if pos.endswith('right') else (w // 3, max(w // 3 + 1, 2 * w // 3))
+                )
+                patch = plane[y0:y1, x0:x1].astype(np.float64)
+                lo, hi = getattr(layer, 'contrast_limits', (0.0, 1.0))
+                denom = max(float(hi) - float(lo), 1e-9)
+                norm = np.clip((patch - float(lo)) / denom, 0.0, 1.0)
+                gamma = float(getattr(layer, 'gamma', 1.0))
+                if gamma != 1.0:
+                    norm = np.power(norm, gamma)
+                accum = min(1.0, accum + float(np.nanmean(norm)) * float(getattr(layer, 'opacity', 1.0)))
+            return float(np.clip(accum, 0.0, 1.0))
+        except Exception:
+            return 0.0
+
+    def _scale_bar_spec_for_tile(self, transform, measured, *, has_multiple_tiles: bool) -> dict | None:
+        style = self.overlay_config.scale_bar
+        is_merge = measured.tile.key is None
+        active_layer = self.viewer.layers.selection.active
+        is_selected = (measured.tile.key is active_layer) or (is_merge and active_layer in measured.tile.layers)
+        if not tile_shows_scale_bar(
+            measured.tile.key,
+            is_merge_tile=is_merge,
+            is_selected_tile=is_selected,
+            has_multiple_tiles=has_multiple_tiles,
+            style=style,
+        ):
             return None
-        maximum = min(120, (right - left) * 0.45) * micrometers_per_pixel
-        power = 10.0 ** floor(log10(maximum))
-        length = max((value for value in (1, 2, 5) if value <= maximum / power), default=1) * power
-        start = np.array([right - length / micrometers_per_pixel, bottom])
-        end = np.array([right, bottom])
-        return self._segments(start, end, (0, 1)), _physical_label(length), (start + end) / 2 - (0, 16)
+        rect = self._tile_screen_rect(transform, measured)
+        if rect is None:
+            return None
+        left, top, right, bottom = rect
+        tw, th = right - left, bottom - top
+        cx, cy = (left + right) / 2.0, (top + bottom) / 2.0
+        if style.orientation == 'vertical':
+            world = transform.imap(np.array([[cx, cy], [cx, cy + 1.0]]))[:, :2][:, ::-1]
+        else:
+            world = transform.imap(np.array([[cx, cy], [cx + 1.0, cy]]))[:, :2][:, ::-1]
+        um_per_px = measured.physical_length(world[1] - world[0])
+        if not um_per_px or not np.isfinite(um_per_px):
+            return None
+
+        metrics = resolve_scale_bar_metrics(tw, th, style)
+        comp = choose_scale_bar_length(tw, th, um_per_px, style, hide_label_override=metrics.hide_label_auto)
+        if comp is None:
+            return None
+
+        ch_color = None
+        if not is_merge and measured.tile.layers:
+            _, ch_color = channel_presentation(measured.tile.layers[0])
+        local_lum = None
+        prev_auto = self._auto_contrast_cache.get(measured.tile.key)
+        if style.color_mode == 'auto_contrast':
+            local_lum = self._sample_tile_corner_luminance(measured, style)
+        bar_hex, lbl_hex = resolve_scale_bar_colors(
+            style, channel_color=ch_color, local_luminance=local_lum, previous_auto_color=prev_auto,
+        )
+        if style.color_mode == 'auto_contrast':
+            self._auto_contrast_cache[measured.tile.key] = bar_hex
+
+        return {
+            'tile_key': measured.tile.key,
+            'tile_rect': rect,
+            'comp': comp,
+            'metrics': metrics,
+            'bar_color': bar_hex,
+            'label_color': lbl_hex,
+        }
+
+    def _channel_label_specs(self, transform) -> list[dict]:
+        cstyle = self.overlay_config.channel_labels
+        if not cstyle.visible or not self.tiles:
+            return []
+        specs = []
+        for key, measured in self.tiles.items():
+            rect = self._tile_screen_rect(transform, measured)
+            if rect is None:
+                continue
+            if key is None:
+                orig_key = 'Merge'
+                disp = cstyle.custom_names.get(orig_key, cstyle.merge_text or 'Merge')
+                col = cstyle.merge_color if cstyle.use_channel_color else cstyle.custom_color
+                layer = None
+            else:
+                layer = measured.tile.layers[0]
+                cname, ccol = channel_presentation(layer)
+                orig_key = cname
+                disp = cstyle.custom_names.get(orig_key, cname)
+                col = ccol if cstyle.use_channel_color else cstyle.custom_color
+            specs.append({
+                'tile_key': key,
+                'layer': layer,
+                'original_key': orig_key,
+                'display_name': disp,
+                'color': col,
+                'tile_rect': rect,
+            })
+        return specs
+
+    def _grid_and_crosshair_specs(self, transform) -> tuple[list[dict], list[dict]]:
+        gstyle = self.overlay_config.grid
+        xstyle = self.overlay_config.crosshair
+        grid_specs = []
+        xh_specs = []
+        for measured in self.tiles.values():
+            rect = self._tile_screen_rect(transform, measured)
+            if rect is None:
+                continue
+            left, top, right, bottom = rect
+            if gstyle.visible and gstyle.spacing > 0:
+                cx, cy = (left + right) / 2.0, (top + bottom) / 2.0
+                if gstyle.mode == 'physical':
+                    wx = transform.imap(np.array([[cx, cy], [cx + 1.0, cy]]))[:, :2][:, ::-1]
+                    wy = transform.imap(np.array([[cx, cy], [cx, cy + 1.0]]))[:, :2][:, ::-1]
+                    um_x = measured.physical_length(wx[1] - wx[0])
+                    um_y = measured.physical_length(wy[1] - wy[0])
+                    if um_x and um_y and um_x > 0 and um_y > 0:
+                        step_x = float(gstyle.spacing) / float(um_x)
+                        step_y = float(gstyle.spacing) / float(um_y)
+                        grid_specs.append({'tile_rect': rect, 'step_x_px': step_x, 'step_y_px': step_y,
+                                           'origin_x': left, 'origin_y': top})
+                else:
+                    # Pixel spacing in data coordinates
+                    w0 = measured.reference.to_world(np.array([[0.0, 0.0], [0.0, float(gstyle.spacing)], [float(gstyle.spacing), 0.0]])) + measured.tile.offset
+                    s0 = self._project(transform, w0)
+                    step_x = float(np.linalg.norm(s0[1] - s0[0]))
+                    step_y = float(np.linalg.norm(s0[2] - s0[0]))
+                    grid_specs.append({'tile_rect': rect, 'step_x_px': step_x, 'step_y_px': step_y,
+                                       'origin_x': float(s0[0, 0]), 'origin_y': float(s0[0, 1])})
+            if xstyle.visible:
+                if xstyle.mode == 'cursor' and self._cursor_screen_pos is not None:
+                    center = (float(self._cursor_screen_pos[0]), float(self._cursor_screen_pos[1]))
+                else:
+                    center = ((left + right) / 2.0, (top + bottom) / 2.0)
+                xh_specs.append({'tile_rect': rect, 'center': center})
+        return grid_specs, xh_specs
+
+    def _timestamp_and_frame_texts(self) -> tuple[str, str]:
+        if not self.tiles:
+            return '', ''
+        ref = next(iter(self.tiles.values())).reference.layer
+        dims = self.viewer.dims
+        offset = dims.ndim - ref.ndim
+        t_ax = _axis_index(ref, ('t', 'time'))
+        z_ax = _axis_index(ref, ('z', 'depth'))
+        data0 = ref.data[0] if getattr(ref, 'multiscale', False) else ref.data
+
+        ts_text = ''
+        if self.overlay_config.timestamp.visible and t_ax is not None and 0 <= t_ax + offset < dims.ndim:
+            t_cur = int(dims.current_step[t_ax + offset])
+            n_t = int(data0.shape[t_ax])
+            times, unit = get_frame_timestamps(ref, n_t)
+            t_val = float(times[t_cur]) if t_cur < len(times) else float(t_cur)
+            ts_text = format_timestamp_text(t_val, unit, self.overlay_config.timestamp.format_mode)
+
+        fc_parts = []
+        if self.overlay_config.frame_counter.visible:
+            if t_ax is not None and 0 <= t_ax + offset < dims.ndim:
+                fc_parts.append(f'T {int(dims.current_step[t_ax + offset]) + 1} / {int(data0.shape[t_ax])}')
+            if z_ax is not None and 0 <= z_ax + offset < dims.ndim:
+                fc_parts.append(f'Z {int(dims.current_step[z_ax + offset]) + 1} / {int(data0.shape[z_ax])}')
+        return ts_text, '  ·  '.join(fc_parts)
+
+    def _scale_bar_data(self, transform, measured):
+        # Legacy helper kept for any direct caller; live rendering uses _scale_bar_spec_for_tile + CanvasOverlayHUD
+        spec = self._scale_bar_spec_for_tile(transform, measured, has_multiple_tiles=len(self.tiles) > 1)
+        if spec is None:
+            return None
+        l, t, r, b = spec['tile_rect']
+        start = np.array([r - spec['comp'].bar_px - 12.0, b - 12.0])
+        end = np.array([r - 12.0, b - 12.0])
+        return self._segments(start, end, (0, 1)), spec['comp'].full_label, (start + end) / 2 - (0, 16)
 
     @staticmethod
     def _segments(start, end, normal):
@@ -1843,7 +2416,7 @@ class MeasurementOverlay(QObject):
         return (self._segments(start, end, normal), label, (start + end) / 2 + normal * label_offset,
                 degrees(atan2(direction[1], direction[0])))
 
-    def _set_marks(self, marks, data, *, selected_indices=(), colors=None):
+    def _set_marks(self, marks, data, *, selected_indices=(), colors=None, line_width=2.0, hud_renders_text=True):
         filtered = []
         sel_set = set(selected_indices)
         for i, mark in enumerate(data):
@@ -1855,12 +2428,17 @@ class MeasurementOverlay(QObject):
         for index, (mark, is_sel, custom_color) in enumerate(filtered):
             if index == len(marks):
                 marks.append(_Mark(self.root, self.font_info))
-            marks[index].set_data(*mark, selected=is_sel, custom_color=custom_color)
+            marks[index].set_data(
+                *mark, selected=is_sel, custom_color=custom_color,
+                line_width=line_width, hud_renders_text=hud_renders_text,
+            )
 
-    def _draw_roi_overlays(self, transform):
-        if not self._roi_overlays or not self.tiles:
+    def _draw_roi_overlays(self, transform) -> list[MeasurementHUDItem]:
+        hud_items: list[MeasurementHUDItem] = []
+        rstyle = self.overlay_config.roi_appearance
+        if not rstyle.visible or not self._roi_overlays or not self.tiles:
             self._set_marks(self.roi_marks, ())
-            return
+            return hud_items
         measured = self.tiles.get(None) or next(iter(self.tiles.values()))
         mark_data = []
         mark_colors = []
@@ -1883,16 +2461,50 @@ class MeasurementOverlay(QObject):
             if all_segs:
                 if is_sel:
                     selected_indices.append(len(mark_data))
-                mark_data.append((np.vstack(all_segs), label, np.mean(centers, axis=0)))
+                cpos = np.mean(centers, axis=0)
+                mark_data.append((np.vstack(all_segs), label, cpos))
                 mark_colors.append(color)
-        self._set_marks(self.roi_marks, mark_data, selected_indices=selected_indices, colors=mark_colors)
+                if rstyle.show_labels and label:
+                    hud_items.append(MeasurementHUDItem(
+                        label=label, pos=QPointF(float(cpos[0]), float(cpos[1])),
+                        color=color or '#FFFFFF', selected=is_sel, is_roi_badge=True,
+                    ))
+        self._set_marks(
+            self.roi_marks, mark_data, selected_indices=selected_indices,
+            colors=mark_colors, line_width=rstyle.line_width, hud_renders_text=True,
+        )
+        return hud_items
 
     def _draw(self):
+        if not self._hud_alive():
+            return
         self._sync_menu()
         transform = self._transform()
-        bar_data = (self._scale_bar_data(transform, tile) for tile in self.tiles.values()) if self.settings.show_scale_bars else ()
-        self._set_marks(self.bars, list(bar_data))
-        self._draw_roi_overlays(transform)
+        try:
+            native_sz = self.canvas.native.size()
+            if self.hud.size() != native_sz:
+                self.hud.resize(native_sz)
+        except RuntimeError:
+            self.hud = None
+            return
+
+        # 1. Scale bar specs + channel labels + grid + crosshair + timestamps -> crisp Qt QPainter HUD
+        has_multi = len(self.tiles) > 1
+        sb_specs = []
+        if self.settings.show_scale_bars and self.overlay_config.scale_bar.visible:
+            for tile in self.tiles.values():
+                spec = self._scale_bar_spec_for_tile(transform, tile, has_multiple_tiles=has_multi)
+                if spec is not None:
+                    sb_specs.append(spec)
+        ch_specs = self._channel_label_specs(transform)
+        grid_specs, xh_specs = self._grid_and_crosshair_specs(transform)
+        ts_text, fc_text = self._timestamp_and_frame_texts()
+        primary_tile = self.tiles.get(None) or next(iter(self.tiles.values()), None)
+        primary_rect = self._tile_screen_rect(transform, primary_tile) if primary_tile is not None else None
+
+        # 2. ROI overlays + stylized measurement marks
+        hud_items = self._draw_roi_overlays(transform)
+        mstyle = self.overlay_config.measurement_labels
         traces = self.traces.get(self.scene, ()) if self.scene is not None else ()
         marks = []
         colors = []
@@ -1904,13 +2516,34 @@ class MeasurementOverlay(QObject):
             if mark is not None and preview is not trace:
                 mark = (mark[0], '', *mark[2:])
             if mark is not None:
-                if trace is self.selected_trace or trace in self._selected_traces:
+                is_sel = (trace is self.selected_trace or trace in self._selected_traces)
+                if is_sel:
                     selected_indices.append(len(marks))
+                tcol = trace.color or mstyle.color
                 marks.append(mark)
-                colors.append(trace.color)
+                colors.append(tcol)
+                lbl = mark[1]
+                lpos = mark[2]
+                ang = float(mark[3]) if len(mark) > 3 else 0.0
+                start_pt = end_pt = None
+                if trace.mode in ('ruler', 'line_mean', 'profile') and len(mark[0]) >= 2:
+                    start_pt = QPointF(float(mark[0][0, 0]), float(mark[0][0, 1]))
+                    end_pt = QPointF(float(mark[0][1, 0]), float(mark[0][1, 1]))
+                if lbl or start_pt is not None:
+                    hud_items.append(MeasurementHUDItem(
+                        label=lbl,
+                        pos=QPointF(float(lpos[0]), float(lpos[1])),
+                        angle=ang,
+                        color=tcol,
+                        selected=is_sel,
+                        is_roi_badge=False,
+                        start=start_pt,
+                        end=end_pt,
+                        endpoint_style=mstyle.endpoint_style,
+                    ))
         if self.pending is not None:
             marks.append(self._trace_data(transform, self.pending, pending=True))
-            colors.append(None)
+            colors.append(mstyle.color)
         if self._select_box_screen is not None:
             p0, p1 = self._select_box_screen
             box = np.array([
@@ -1921,8 +2554,23 @@ class MeasurementOverlay(QObject):
             ], dtype=float)
             marks.append((box, '', (p0 + p1) / 2.0))
             colors.append(_SELECTION_COLOR)
-        self._set_marks(self.dimensions, marks, selected_indices=selected_indices, colors=colors)
+        self._set_marks(
+            self.dimensions, marks, selected_indices=selected_indices,
+            colors=colors, line_width=mstyle.line_width, hud_renders_text=True,
+        )
         self._draw_handles(transform)
+
+        self.bars = self.hud.set_scene_state(
+            self.overlay_config,
+            scale_bar_specs=sb_specs,
+            channel_label_specs=ch_specs,
+            grid_specs=grid_specs,
+            crosshair_specs=xh_specs,
+            timestamp_text=ts_text,
+            frame_counter_text=fc_text,
+            primary_tile_rect=primary_rect,
+            measurement_items=hud_items,
+        )
         self.canvas._scene_canvas.update()
 
     def _draw_handles(self, transform):
@@ -1937,12 +2585,18 @@ class MeasurementOverlay(QObject):
         self._set_marks(self.handles, data)
 
     def close(self):
+        self._closed = True
         self._activate(None)
         self._stop_updates()
-        self.canvas.native.removeEventFilter(self)
-        self.canvas.native.setMouseTracking(self._mouse_tracking)
+        self._hover_dwell_timer.stop()
+        try:
+            self.canvas.native.removeEventFilter(self)
+            self.canvas.native.setMouseTracking(self._mouse_tracking)
+        except RuntimeError:
+            pass
         for event in self._events:
             event.disconnect(self.schedule)
+        self.settings.events.show_scale_bars.disconnect(self._on_show_scale_bars_setting)
         self.settings.events.ruler_units.disconnect(self._units_changed)
         self.viewer.events.theme.disconnect(self._sync_tool_icons)
         self.viewer.dims.events.point.disconnect(self._slice_changed)
@@ -1951,8 +2605,18 @@ class MeasurementOverlay(QObject):
         self._watch_projection(set())
         if self.profile_window is not None:
             self.profile_window.close()
+        if self.hud is not None:
+            try:
+                self.hud.hide()
+                self.hud.deleteLater()
+            except RuntimeError:
+                pass
+            self.hud = None
         self.root.parent = None
         for widget in self._toolbar_widgets:
-            widget.hide()
-            widget.deleteLater()
+            try:
+                widget.hide()
+                widget.deleteLater()
+            except RuntimeError:
+                pass
         self.deleteLater()
