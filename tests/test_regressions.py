@@ -1,5 +1,6 @@
 """Regression coverage for the original v0.1.2 audit findings."""
 import csv
+import gc
 import json
 import os
 os.environ['NAPARI_CONFIG'] = ''
@@ -146,8 +147,10 @@ class BrowserTests(unittest.TestCase):
         QTest.qWait(150)
         return layers
 
-    def child_menu_action(self, item, *titles):
+    def child_menu_action(self, item, *titles, enabled=True):
         tree = self.browser.file_list
+        tree.scrollToItem(item)
+        QTest.qWait(30)
         viewport = tree.viewport()
         position = tree.visualItemRect(item).center()
         result = []
@@ -156,12 +159,21 @@ class BrowserTests(unittest.TestCase):
             popup = QApplication.activePopupWidget()
             try:
                 self.assertIsNotNone(popup, 'The native layer menu did not open')
+                names = [a.text().replace('&', '') for a in popup.actions() if a.isVisible() and not a.isSeparator()]
+                self.assertIn('Duplicate Layer', names)
+                self.assertIn('Visualization', names)
+                self.assertEqual(names.count('Delete'), 1)
+                self.assertEqual(names[-1], 'Delete')
                 menu = popup
                 for title in titles:
                     action = next(a for a in menu.actions() if a.text().replace('&', '') == title)
-                    self.assertTrue(action.isVisible() and action.isEnabled(), title)
+                    self.assertTrue(action.isVisible(), title)
+                    self.assertEqual(action.isEnabled(), enabled, title)
                     menu = action.menu()
-                action.trigger()
+                if enabled and titles == ('Delete',):
+                    QTest.mouseClick(popup, Qt.MouseButton.LeftButton, pos=popup.actionGeometry(action).center())
+                elif enabled:
+                    action.trigger()
                 result.append(None)
             except Exception as error:
                 result.append(error)
@@ -176,6 +188,190 @@ class BrowserTests(unittest.TestCase):
         self.assertTrue(result)
         if result[0] is not None:
             raise result[0]
+
+    def test_file_context_menu_preserves_native_channel_actions(self):
+        v, b = self.viewer, self.browser
+        first, second = self.add_file('first.tif', (48, 64), ('Y', 'X'))
+        key = b._current
+        b._select_channel(second)
+        points = v.add_points([[5, 6]])
+        QTest.qWait(120)
+        self.child_menu_action(b._file_items[key], 'Visualization', 'Bounding Box')
+        self.assertTrue(second.bounding_box.visible)
+        self.assertFalse(first.bounding_box.visible)
+        self.assertFalse(points.bounding_box.visible)
+        self.child_menu_action(b._child_items[points], 'Visualization', 'Bounding Box')
+        self.assertTrue(points.bounding_box.visible)
+        other = self.add_file('other.tif', (48, 64), ('Y', 'X'))
+        self.child_menu_action(b._file_items[key], 'Duplicate Layer')
+        self.assertEqual(b._current, key)
+        self.assertEqual(b._scene.annotations, [points])
+        self.assertEqual(len(b._scene.images), 3)
+        self.assertEqual(b._scene.images[2].name, '561 copy')
+        self.assertNotIn(other[0], v.layers)
+        self.child_menu_action(b._child_items[points], 'Delete')
+        self.assertNotIn(points, v.layers)
+        self.assertIn(second, v.layers)
+
+    def test_file_context_menu_convert_only_image_round_trip(self):
+        v, b = self.viewer, self.browser
+        with layer_source(path='single.tif'):
+            layer = v.add_image(np.ones((48, 64), dtype=np.uint16), name='488')
+        QTest.qWait(140)
+        key, scene = b._current, b._scene
+        self.child_menu_action(b._file_items[key], 'Convert to Labels')
+        self.assertIs(b._scene, scene)
+        self.assertEqual(b._current, key)
+        self.assertEqual(v.layers[0]._type_string, 'labels')
+        self.child_menu_action(b._child_items[v.layers[0]], 'Convert to Image')
+        self.assertEqual(b._current, key)
+        self.assertEqual(scene.images, [v.layers[0]])
+        np.testing.assert_array_equal(v.layers[0].data, layer.data)
+
+    def test_delete_child_layers_preserves_channel_and_locks(self):
+        v, b = self.viewer, self.browser
+        images = self.add_file('annotations.tif', (48, 64), ('Y', 'X'))
+        b._select_channel(images[0])
+        shape = v.add_shapes(ndim=2)
+        points = v.add_points([[5, 6]])
+        labels = v.add_labels(np.ones((48, 64), dtype=np.uint8))
+        QTest.qWait(150)
+        points.locked = True
+        self.child_menu_action(b._child_items[points], 'Delete', enabled=False)
+        self.child_menu_action(b._child_items[shape], 'Delete')
+        self.assertNotIn(shape, v.layers)
+        self.assertNotIn(shape, b._child_items)
+        self.assertIn(points, v.layers)
+        self.assertIn(labels, v.layers)
+        self.assertIs(b._channel, images[0])
+        points.locked = False
+        b.file_list.setCurrentItem(b._child_items[points])
+        b._child_items[labels].setSelected(True)
+        QTest.qWait(100)
+        self.assertEqual(set(v.layers.selection), {points, labels})
+        self.child_menu_action(b._child_items[points], 'Delete')
+        self.assertEqual(list(v.layers), images)
+        self.assertFalse(b._child_items)
+        self.assertIs(b._channel, images[0])
+        self.assertEqual([image.visible for image in images], [True, False])
+
+    def test_delete_file_targets_clicked_group_and_leaves_disk_untouched(self):
+        v, b = self.viewer, self.browser
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / 'series.ome.tif'
+            write_multiseries(path)
+            original = path.read_bytes()
+            self.open_file(path)
+            b._create_child(b._current, 'Shapes')
+            QTest.qWait(130)
+            key = b._current
+            group = b._groups[key]
+            layers = [layer for scene in group.scenes.values() for layer in scene.layers]
+            other = self.add_file('other.tif', (48, 64), ('Y', 'X'))
+            current = b._current
+            with patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.No) as question:
+                self.child_menu_action(b._file_items[key], 'Delete')
+                self.assertIn(path.name, question.call_args.args[2])
+                self.assertIn('unsaved child layers', question.call_args.args[2])
+                self.assertEqual(question.call_args.args[-1], QMessageBox.StandardButton.No)
+            self.assertIn(key, b._groups)
+            self.assertEqual(b._current, current)
+            with patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.Yes):
+                self.child_menu_action(b._file_items[key], 'Delete')
+                self.assertNotIn(key, b._groups)
+                self.assertTrue(all(layer not in b._membership for layer in layers))
+                self.assertEqual(list(v.layers), other)
+                self.assertEqual(path.read_bytes(), original)
+                self.child_menu_action(b._file_items[current], 'Delete')
+            self.assertFalse(b._groups)
+            self.assertFalse(v.layers)
+            self.assertEqual(b.file_list.topLevelItemCount(), 0)
+
+    def test_switch_immediately_after_batch_import_and_reuse_lut(self):
+        v, b = self.viewer, self.browser
+        tree, panel = b.file_list, b.channel_controls
+        with TemporaryDirectory() as temp:
+            paths = [Path(temp) / f'{i}.ome.tif' for i in range(3)]
+            for path in paths:
+                write_multiseries(path)
+            b.open_paths(paths)
+            first, second, last = b._groups
+            layer = b._scene.images[0]
+            card = panel.cards[layer]
+            layer.gamma = 1.5
+            batches = []
+            v.layers.events.end_batch.connect(lambda event: batches.append(tuple(v.layers)))
+            for key in (first, second, first):
+                tree.setCurrentItem(b._file_items[key])
+            QTest.qWait(150)
+            self.assertEqual(b._current, first)
+            self.assertEqual(batches, [()])
+            self.assertFalse(card.isVisible())
+            for key in (second, last, first, last):
+                tree.setCurrentItem(b._file_items[key])
+                QTest.qWait(120)
+                self.assertEqual(b._current, key)
+                self.assertEqual(tuple(v.layers), tuple(b._groups[key].layers))
+                self.assertEqual(tuple(panel.cards), tuple(b._scene.images))
+            QTest.qWait(100)
+            self.assertIs(panel.cards[layer], card)
+            self.assertAlmostEqual(card.gamma.value(), 1.5)
+            self.assertFalse(card.plot.pixmap().isNull())
+            rendered = card.plot.pixmap().cacheKey()
+            layer.gamma = 1.2
+            QTest.qWait(100)
+            self.assertNotEqual(card.plot.pixmap().cacheKey(), rendered)
+            closed = set(b._groups[first].layers)
+            b._remove_file(first)
+            self.assertFalse(closed.intersection(panel._inactive))
+            self.assertIs(panel.cards[layer], card)
+
+    def test_switch_during_native_import_keeps_latest_click_and_shapes(self):
+        v, b = self.viewer, self.browser
+        images = self.add_file('first.nd2', (8, 30, 40), ('T', 'Y', 'X'))
+        shape = v.add_shapes([np.array([[1, 2], [6, 9], [5, 4]])], shape_type='polygon')
+        QTest.qWait(100)
+        first = b._current
+        v.dims.set_current_step(0, 5)
+        self.add_file('second.nd2', (6, 25, 35), ('T', 'Y', 'X'))
+        second = b._current
+        v.dims.set_current_step(0, 3)
+        with layer_source(path='third.nd2'):
+            third = v.add_image(np.ones((12, 10), dtype=np.float32))
+        self.assertTrue(b._refresh_timer.isActive())
+        b.file_list.setCurrentItem(b._child_items[shape])
+        QTest.qWait(180)
+        self.assertEqual(b._current, first)
+        self.assertEqual(list(v.layers), [*images, shape])
+        self.assertIs(v.layers.selection.active, shape)
+        self.assertEqual(v.dims.current_step[0], 5)
+        self.assertEqual(shape.nshapes, 1)
+        self.assertIn(third, b._membership)
+        b.file_list.setCurrentItem(b._file_items[second])
+        QTest.qWait(150)
+        self.assertEqual(b._current, second)
+        self.assertEqual(v.dims.current_step[0], 3)
+        self.assertIsNone(b._pending)
+
+    def test_nd2_starts_at_first_frame_and_restores_last_step(self):
+        v, b = self.viewer, self.browser
+        dims = v.dims
+        data = np.zeros((3, 9, 5, 32, 48), dtype=np.uint16)
+        layers = [(data, {'name': '488', 'axis_labels': ('P', 'T', 'Z', 'Y', 'X')}, 'image')]
+        with patch('napari_lutify._widget.read_microscopy', return_value=layers):
+            self.open_file(Path('stack.ND2'))
+        key = b._current
+        self.assertEqual(dims.current_step[:3], (1, 0, 2))
+        dims.set_current_step(1, 6)
+        self.add_file('other.tif', (9, 32, 48), ('T', 'Y', 'X'))
+        self.assertEqual(dims.current_step[0], 4)
+        b.file_list.setCurrentItem(b._file_items[key])
+        QTest.qWait(150)
+        self.assertEqual(dims.current_step[:3], (1, 6, 2))
+        self.add_file('native.nd2', (9, 32, 48), ('T', 'Y', 'X'))
+        self.assertEqual(dims.current_step[0], 0)
+        self.add_file('zstack.nd2', (9, 32, 48), ('Z', 'Y', 'X'))
+        self.assertEqual(dims.current_step[0], 0)
 
     def test_child_context_menu_uses_native_actions_on_the_clicked_file(self):
         viewer, browser = self.viewer, self.browser
@@ -483,6 +679,96 @@ class BrowserTests(unittest.TestCase):
         self.dock.show()
         QTest.qWait(150)
         self.assertIn(labels, w._scene.annotations)
+
+    def test_shape_creation_and_selection_preserve_view(self):
+        v, b = self.viewer, self.browser
+        images = self.add_file('shapes.tif', (4, 256, 320), ('T', 'Y', 'X'))
+        tree, camera = b.file_list, v.scene.camera
+        canvas = b._qt_viewer.canvas.native
+        main = tree.topLevelItem(0)
+        button = tree.itemWidget(main, 1).findChild(QToolButton, 'newShapes')
+
+        def state():
+            return (tuple(camera.center), camera.zoom, tuple(v.dims.current_step), canvas.size(),
+                    canvas.mapToGlobal(QPoint()), b._montage.root.visible)
+
+        def select(item, expected):
+            tree.scrollToItem(item)
+            QTest.qWait(30)
+            QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=tree.visualItemRect(item).center())
+            QTest.qWait(100)
+            self.assertEqual(state(), expected)
+
+        for channel in (None, images[0]):
+            b._select_channel(channel)
+            v.dims.set_current_step(0, 2)
+            camera.zoom *= 1.4
+            camera.center = (0, 85, 126)
+            QTest.qWait(100)
+            before = state()
+            with patch.object(b, '_fit', wraps=b._fit) as fit:
+                QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+                QTest.qWait(160)
+                shape = v.layers.selection.active
+                self.assertEqual(shape._type_string, 'shapes')
+                self.assertIs(tree.itemWidget(main, 1).findChild(QToolButton, 'newShapes'), button)
+                self.assertEqual(state(), before)
+                shape.mode = 'add_rectangle'
+                overlay = b._measurements
+                tile = overlay.tiles[channel]
+                world = tile.reference.to_world(np.array(((55, 80), (110, 150))))
+                start, end = overlay._project(overlay._transform(), world)
+                left, none = Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton
+                send_mouse(canvas, QEvent.Type.MouseButtonPress, start, left, left)
+                send_mouse(canvas, QEvent.Type.MouseMove, end, none, left)
+                send_mouse(canvas, QEvent.Type.MouseButtonRelease, end, left, none)
+                QTest.qWait(90)
+                self.assertEqual(len(shape.data), 1)
+                self.assertEqual(state(), before)
+                select(main, before)
+                self.assertIs(b._control_pages.currentWidget(), b.channel_controls)
+                select(b._child_items[shape], before)
+                self.assertIs(v.layers.selection.active, shape)
+                camera.zoom *= 1.15
+                camera.center = (0, 44, 133)
+                QTest.qWait(80)
+                adjusted = state()
+                select(main, adjusted)
+                fit.assert_not_called()
+
+    def test_shape_buttons_have_native_pixmaps_after_repaint(self):
+        b = self.browser
+        images = self.add_file('icons.tif', (160, 200), ('Y', 'X'))
+        tree = b.file_list
+        parent = tree.topLevelItem(0)
+        row = tree.itemWidget(parent, 1)
+        add = row.findChild(QToolButton, 'newShapes')
+        for _ in range(3):
+            QTest.mouseClick(add, Qt.MouseButton.LeftButton)
+            QTest.qWait(120)
+            shape = self.viewer.layers.selection.active
+            self.assertEqual(shape._type_string, 'shapes')
+            gc.collect()
+            buttons = [*row.findChildren(QToolButton), b._measurements.select_button,
+                       *b._measurements.tool_buttons.values()]
+            for button in buttons:
+                icon = button.icon()
+                self.assertIn(button.iconSize(), icon.availableSizes())
+                self.assertFalse(icon.pixmap(button.iconSize()).isNull())
+                button.repaint()
+            shape.mode = 'add_rectangle'
+            overlay = b._measurements
+            tile = overlay.tiles[images[0]]
+            world = tile.reference.to_world(np.array(((30, 50), (80, 100)))) + tile.tile.offset
+            start, end = overlay._project(overlay._transform(), world)
+            left, none = Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton
+            send_mouse(overlay.canvas.native, QEvent.Type.MouseButtonPress, start, left, left)
+            send_mouse(overlay.canvas.native, QEvent.Type.MouseMove, end, none, left)
+            send_mouse(overlay.canvas.native, QEvent.Type.MouseButtonRelease, end, left, none)
+            self.assertEqual(len(shape.data), 0)
+            self.viewer.layers.remove(shape)
+            QTest.qWait(110)
+            self.assertIs(tree.itemWidget(tree.topLevelItem(0), 1), row)
 
     def test_windows_appearance_switches_native_theme(self):
         settings = get_plugin_settings(PLUGIN_NAME).appearance

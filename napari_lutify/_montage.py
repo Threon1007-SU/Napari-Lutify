@@ -2,11 +2,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from math import ceil, sqrt
+from sys import platform
 
 import numpy as np
 from napari._vispy.utils.visual import create_vispy_layer
-from napari.components import LayerList
 from napari.utils.events import disconnect_events
+from vispy.gloo import gl
 from vispy.scene import Node
 from vispy.scene.visuals import Line
 from vispy.visuals.transforms import STTransform
@@ -22,9 +23,9 @@ class ImageTile:
 
 def displayed_bounds(viewer, layers):
     """Get augmented world-space bounds in the active viewer's units."""
-    layers = tuple(layers)
-    layer_list = LayerList(layers)
-    extent = layer_list._get_extent_world(
+    # A temporary LayerList registers event handlers on every channel.
+    # The viewer can calculate the bounds for just the requested extents.
+    extent = viewer.layers._get_extent_world(
         [layer._extent_augmented for layer in layers],
         augmented=True, units=viewer.layers.extent.units,
     )
@@ -82,6 +83,19 @@ class ChannelMontage:
         self.merge_frame.set_gl_state('translucent', depth_test=False)
         self.bounds = None
         self.tiles = []
+        self._attribute_count = None
+        if platform == 'win32':
+            self.canvas._scene_canvas.events.draw.connect(self._begin_frame, position='first')
+
+    def _begin_frame(self, event):
+        # VisPy enables the attributes each shader uses, but leaves extra
+        # arrays enabled. Deleting an overlay's buffer can turn its offset
+        # into a null-relative address on the next Windows glDrawArrays.
+        # Reset only this canvas, with its GL context current in paintGL.
+        if self._attribute_count is None:
+            self._attribute_count = int(gl.glGetParameter(gl.GL_MAX_VERTEX_ATTRIBS))
+        for index in range(self._attribute_count):
+            gl.glDisableVertexAttribArray(index)
 
     def hide(self):
         self.root.visible = False
@@ -143,6 +157,8 @@ class ChannelMontage:
             view.close()
 
     def close(self):
+        if platform == 'win32':
+            self.canvas._scene_canvas.events.draw.disconnect(self._begin_frame)
         self.clear()
         self.merge_frame.parent = None
         self.root.parent = None

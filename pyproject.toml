@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "napari-lutify"
-version = "0.2.13"
+version = "0.2.17"
 description = "Browse microscopy files and compare their channels in napari"
 readme = "README.md"
 license = "MIT"

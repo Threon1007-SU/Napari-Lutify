@@ -6,8 +6,8 @@ from weakref import WeakKeyDictionary
 
 import numpy as np
 import pint
-from napari._qt.qt_resources import QColoredSVGIcon
 from napari._vispy.visuals.text import Text
+from napari.layers import Shapes
 from napari.layers.shapes._shapes_utils import rdp
 from napari.settings import get_settings
 from napari.utils.notifications import show_warning
@@ -19,6 +19,7 @@ from vispy.scene import Node
 from vispy.scene.visuals import Line
 
 from ._fluorescence import ProfileDialog, area_samples, channel_means, line_profile, mean_label
+from ._icons import tool_icon
 from ._reader import PLUGIN_NAME, lutify_metadata
 
 
@@ -415,9 +416,9 @@ class MeasurementOverlay(QObject):
 
     def _sync_tool_icons(self, event=None):
         theme = get_theme(self.viewer.theme)
-        self.select_button.setIcon(QColoredSVGIcon.from_resources('select').colored(color=theme.icon.as_hex()))
+        self.select_button.setIcon(tool_icon('select', theme.icon.as_hex(), 18))
         for name, (_, icon, _) in _TOOL_GROUPS.items():
-            self.tool_buttons[name].setIcon(QColoredSVGIcon.from_resources(icon).colored(color=theme.icon.as_hex()))
+            self.tool_buttons[name].setIcon(tool_icon(icon, theme.icon.as_hex(), 18))
         style = f'''
             QToolButton {{ border: 1px solid transparent; border-radius: 4px; padding: 2px 5px 2px 2px; }}
             QToolButton:enabled:hover {{ background: {theme.highlight.as_hex()}; }}
@@ -595,6 +596,17 @@ class MeasurementOverlay(QObject):
             self._gesture = None
             self._endpoint_edit = None
             self.schedule()
+        if (kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick)
+                and len(self.tiles) > 1 and not self._pan_key and self.active_tool is None
+                and event.button() == Qt.MouseButton.LeftButton):
+            active = self.viewer.layers.selection.active
+            if isinstance(active, Shapes) and active.mode.startswith('add_'):
+                # A channel preview has a display-only offset. Sending its
+                # coordinates to napari would draw outside the source image.
+                hit = self._image_position(self._mouse_position(event))
+                if hit is not None and hit[0] is not None:
+                    self.viewer.status = 'Draw on the merged image or switch to a single channel.'
+                    return True
         if (kind == QEvent.Type.MouseButtonDblClick and self.active_tool is None
                 and event.button() == Qt.MouseButton.LeftButton
                 and event.modifiers() == Qt.KeyboardModifier.NoModifier and len(self.tiles) > 1):

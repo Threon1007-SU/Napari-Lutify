@@ -5,8 +5,8 @@ from weakref import WeakKeyDictionary, WeakSet
 
 import numpy as np
 from napari._qt.layer_controls.widgets.qt_colormap_control import QtColormapControl
-from qtpy.QtCore import QLocale, QPointF, QRectF, QSignalBlocker, QTimer, Qt, Signal
-from qtpy.QtGui import QColor, QDoubleValidator, QPainter, QPainterPath, QPalette, QPen, QPolygonF
+from qtpy.QtCore import QEvent, QLocale, QPointF, QRectF, QSignalBlocker, QTimer, Qt, Signal
+from qtpy.QtGui import QColor, QDoubleValidator, QPainter, QPainterPath, QPalette, QPen, QPixmap, QPolygonF
 from qtpy.QtWidgets import (
     QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QScrollArea, QScrollBar,
     QSizePolicy, QToolButton, QVBoxLayout, QWidget,
@@ -19,6 +19,7 @@ from ._reader import PLUGIN_NAME, WAVELENGTHS, known_wavelength, lutify_metadata
 _INITIALIZED_RANGES = WeakSet()
 _PLOT_DOMAINS = WeakKeyDictionary()
 _SCROLL_TICKS = 1_000_000
+_MAX_INACTIVE_CARDS = 6
 
 
 def _format_value(value):
@@ -64,7 +65,7 @@ def _set_limit(layer, index, value):
         layer.contrast_limits = tuple(limits)
 
 
-class ContrastPlot(QWidget):
+class ContrastPlot(QLabel):
     """A transfer curve with two draggable intensity limits."""
 
     zoom_changed = Signal()
@@ -72,10 +73,14 @@ class ContrastPlot(QWidget):
     def __init__(self, layer, parent=None):
         super().__init__(parent)
         self.layer = layer
+        self._render_timer = QTimer(self)
+        self._render_timer.setSingleShot(True)
+        self._render_timer.timeout.connect(self._render)
         self._drag_index = None
         self._drag_domain = None
         self.setFixedHeight(108)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setCursor(Qt.CursorShape.SizeHorCursor)
         self.setToolTip('Scroll to zoom the horizontal axis. Drag the black or white marker to adjust its limit.')
 
@@ -96,11 +101,11 @@ class ContrastPlot(QWidget):
     def _set_domain(self, left, right):
         _INITIALIZED_RANGES.add(self.layer)
         _PLOT_DOMAINS[self.layer] = (left, right)
-        self.update()
+        self.request_render()
 
     def reset_zoom(self):
         _PLOT_DOMAINS.pop(self.layer, None)
-        self.update()
+        self.request_render()
         self.zoom_changed.emit()
 
     def _x_for_value(self, value, rect=None, domain=None):
@@ -108,8 +113,40 @@ class ContrastPlot(QWidget):
         lo, hi = self._domain() if domain is None else domain
         return rect.left() + (value - lo) / (hi - lo) * rect.width()
 
-    def paintEvent(self, event):
-        painter = QPainter(self)
+    # Keep Qt's paint path native. On Windows, PySide can crash resolving a
+    # Python paintEvent override while the channel cards are being replaced.
+    def request_render(self):
+        if self.isVisible():
+            self._render_timer.start(0)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.request_render()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.request_render()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.PaletteChange, QEvent.Type.FontChange, QEvent.Type.StyleChange):
+            self.request_render()
+
+    def _render(self):
+        if not self.isVisible() or self.size().isEmpty():
+            return
+        ratio = self.devicePixelRatioF()
+        pixmap = QPixmap(self.size() * ratio)
+        pixmap.setDevicePixelRatio(ratio)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        try:
+            self._draw_curve(painter)
+        finally:
+            painter.end()
+        self.setPixmap(pixmap)
+
+    def _draw_curve(self, painter):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         rect = self._plot_rect()
         lo, hi = self._domain()
@@ -165,7 +202,6 @@ class ContrastPlot(QWidget):
             width = painter.fontMetrics().horizontalAdvance(label) + 4
             left = min(max(2.0, x - width / 2), self.width() - width - 2)
             painter.drawText(QRectF(left, rect.bottom() + 3, width, 17), Qt.AlignmentFlag.AlignCenter, label)
-        painter.end()
 
     def wheelEvent(self, event):
         steps = event.angleDelta().y() / 120 or event.pixelDelta().y() / 60
@@ -410,7 +446,7 @@ class ChannelControls(QFrame):
             self._initial_range_timer.start(0)
 
     def _refresh_plot(self, event=None):
-        self.plot.update()
+        self.plot.request_render()
 
     def _refresh_range(self, event=None):
         self._refresh_plot()
@@ -462,6 +498,7 @@ class ChannelControls(QFrame):
 
     def disconnect(self):
         self._initial_range_timer.stop()
+        self.plot._render_timer.stop()
         self.layer.events.contrast_limits.disconnect(self._sync_limits)
         self.layer.events.contrast_limits_range.disconnect(self._refresh_range)
         self.layer.events.gamma.disconnect(self._sync_gamma)
@@ -492,27 +529,41 @@ class LutPanel(QScrollArea):
         self._empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._layout.insertWidget(0, self._empty)
         self.cards = {}
+        self._inactive = {}
         self._expanded = WeakKeyDictionary()
 
-    def set_layers(self, layers):
+    def set_layers(self, layers, *, retained=()):
         layers = tuple(layers)
         presentations = channel_presentations(layers)
-        if layers == tuple(self.cards):
+        changed = layers != tuple(self.cards)
+        if changed:
             for layer, card in self.cards.items():
-                card.refresh_title(presentations[layer])
-            return
-        for layer, card in self.cards.items():
-            self._expanded[layer] = card.header.isChecked()
-            card.disconnect()
-            self._layout.removeWidget(card)
-            card.hide()
-            card.deleteLater()
-        self.cards.clear()
-        self._empty.setVisible(not layers)
+                self._layout.removeWidget(card)
+                card.hide()
+                self._inactive[layer] = card
+            self.cards.clear()
+            self._empty.setVisible(not layers)
         for layer in layers:
-            card = ChannelControls(layer, presentations[layer])
-            card.copy_requested.connect(self.copy_requested.emit)
-            card.header.setChecked(self._expanded.get(layer, True))
-            self.cards[layer] = card
-            self._layout.insertWidget(self._layout.count() - 1, card)
-        self.verticalScrollBar().setValue(0)
+            card = self.cards.get(layer) or self._inactive.pop(layer, None)
+            if card is None:
+                card = ChannelControls(layer, presentations[layer])
+                card.copy_requested.connect(self.copy_requested.emit)
+                card.header.setChecked(self._expanded.get(layer, True))
+            else:
+                card.refresh_title(presentations[layer])
+            if changed:
+                self.cards[layer] = card
+                self._layout.insertWidget(self._layout.count() - 1, card)
+                card.show()
+        if changed:
+            self.verticalScrollBar().setValue(0)
+
+        # Retain only recent, still-open channels. Closing a document or
+        # restoring napari must release its controls and signal connections.
+        recent = [layer for layer in self._inactive if layer in retained][-_MAX_INACTIVE_CARDS:]
+        for layer in tuple(self._inactive):
+            if layer not in recent:
+                card = self._inactive.pop(layer)
+                self._expanded[layer] = card.header.isChecked()
+                card.disconnect()
+                card.deleteLater()

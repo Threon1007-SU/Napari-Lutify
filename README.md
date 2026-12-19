@@ -36,8 +36,14 @@ Start or restart napari and choose **Plugins → napari-lutify**.
 3. In a channel's LUT controls, drag the black and white markers or enter intensity limits in the numeric fields. Scroll over the plot to zoom and drag the horizontal scrollbar to pan. **Fit** zooms to the current limits, **Full** shows the full range, and **Auto** calculates new limits.
 4. Use the three icons on an image file row to create child layers. Click the arrow to expand the row and click a child layer's name to edit it. A dot in the box beside the child means it is visible.
 
-Right-click a child layer to open napari's layer menu. Select multiple child layers in the same series with **Ctrl** or **Shift** for commands such as **Link Layers**.
+ND2 time series open at the first frame (T = 0). Switching files stops playback and returning to an open file restores its last position. When you move quickly through the list, the viewer skips intermediate selections and opens the last selected file. ND2 stacks without a time axis start at the first plane of the leading stack axis.
+
+Right-click a file or child layer to open napari's layer menu with **Delete** at the bottom. On a file row, native commands target the selected image channel, or the first channel in **All**. **Delete** removes the whole file group from the viewer after confirmation and leaves the file on disk untouched.
+
+Select multiple child layers in the same series with **Ctrl** or **Shift** for commands such as **Link Layers**. On child rows, **Delete** immediately removes the selected unlocked child layers.
 Switching files or series preserves links between child layers, including links limited to specific properties.
+
+Creating or selecting a **Shapes** layer keeps your zoom, image position, and channel layout. In **All**, draw on the upper-left merge. The individual tiles are previews. To annotate a single channel, open that channel and select the Shapes layer.
 
 Channel switches keep the zoom, the same image region, and the current T/Z position. Double-click a channel tile in **All** with Line and Lasso inactive to center the single-channel view on that point. Return to **All** to recover its last viewport.
 
