@@ -5,11 +5,13 @@ from weakref import WeakKeyDictionary, WeakSet
 
 import numpy as np
 from napari._qt.layer_controls.widgets.qt_colormap_control import QtColormapControl
+from napari.utils.colormaps import Colormap
 from qtpy.QtCore import QEvent, QLocale, QPointF, QRectF, QSignalBlocker, QTimer, Qt, Signal
 from qtpy.QtGui import QColor, QDoubleValidator, QPainter, QPainterPath, QPalette, QPen, QPixmap, QPolygonF
 from qtpy.QtWidgets import (
-    QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QScrollArea, QScrollBar,
-    QSizePolicy, QToolButton, QVBoxLayout, QWidget,
+    QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QFrame, QGridLayout,
+    QHBoxLayout, QLabel, QLineEdit, QMenu, QScrollArea, QScrollBar, QSizePolicy, QToolButton,
+    QVBoxLayout, QWidget,
 )
 from superqt import QLabeledDoubleSlider
 
@@ -18,8 +20,13 @@ from ._reader import PLUGIN_NAME, WAVELENGTHS, known_wavelength, lutify_metadata
 
 _INITIALIZED_RANGES = WeakSet()
 _PLOT_DOMAINS = WeakKeyDictionary()
+_INITIAL_STATE = WeakKeyDictionary()
+_BASE_COLORMAPS = WeakKeyDictionary()
+_DISPLAY_FLAGS = WeakKeyDictionary()
 _SCROLL_TICKS = 1_000_000
 _MAX_INACTIVE_CARDS = 6
+_MAX_STACK_ELEMENTS = 2_000_000
+_MAX_STACK_SLICES = 16
 
 
 def _format_value(value):
@@ -27,7 +34,8 @@ def _format_value(value):
 
 
 def _colormap_color(layer):
-    rgb = layer.colormap.map([0.9])[0, :3]
+    base = _BASE_COLORMAPS.get(layer) or layer.colormap
+    rgb = base.map([0.9])[0, :3]
     return QColor.fromRgbF(*np.clip(rgb * 0.75 + 0.25, 0, 1))
 
 
@@ -65,24 +73,223 @@ def _set_limit(layer, index, value):
         layer.contrast_limits = tuple(limits)
 
 
+def _sensor_saturation_threshold(layer) -> float | None:
+    """Return the hardware acquisition saturation threshold if known for this layer."""
+    explicit = lutify_metadata(layer.metadata, 'sensor_max')
+    if explicit is not None:
+        try:
+            val = float(explicit)
+            if np.isfinite(val):
+                return val
+        except (TypeError, ValueError):
+            pass
+    dtype = np.dtype(layer.dtype)
+    if np.issubdtype(dtype, np.unsignedinteger):
+        return float(np.iinfo(dtype).max)
+    if np.issubdtype(dtype, np.signedinteger):
+        return float(np.iinfo(dtype).max)
+    return None
+
+
+def sample_layer_pixels(layer, scope: str = 'frame', roi_mask: np.ndarray | None = None) -> np.ndarray:
+    """Extract 1D finite float64 pixel samples for histogram & percentile computation.
+
+    scope: 'frame' (current 2D slice), 'stack' (full or uniformly subsampled stack),
+           or 'roi' (pixels inside roi_mask on current slice).
+    """
+    raw = None
+    if scope in ('frame', 'roi'):
+        try:
+            sliced = getattr(layer._slice, 'image', None)
+            if sliced is not None and sliced.raw is not None and sliced.raw.size > 0:
+                raw = np.asarray(sliced.raw)
+        except Exception:
+            raw = None
+        if raw is None:
+            data = layer.data[0] if layer.multiscale else layer.data
+            if data.ndim <= 2 or (layer.rgb and data.ndim == 3):
+                raw = np.asarray(data)
+            else:
+                lead = data.ndim - (3 if layer.rgb else 2)
+                idx = tuple(0 for _ in range(lead)) + (slice(None),) * (data.ndim - lead)
+                raw = np.asarray(data[idx])
+        if layer.rgb and raw.ndim >= 3 and raw.shape[-1] in (3, 4):
+            raw = raw[..., :3].mean(axis=-1)
+        if scope == 'roi' and roi_mask is not None:
+            if roi_mask.shape == raw.shape[:2]:
+                values = raw[roi_mask]
+            else:
+                values = np.empty(0, dtype=np.float64)
+        else:
+            values = raw.ravel()
+    else:
+        data = layer.data[0] if layer.multiscale else layer.data
+        spatial = 3 if layer.rgb else 2
+        if data.size <= _MAX_STACK_ELEMENTS or data.ndim <= spatial:
+            arr = np.asarray(data)
+            if layer.rgb and arr.ndim >= 3 and arr.shape[-1] in (3, 4):
+                arr = arr[..., :3].mean(axis=-1)
+            values = arr.ravel()
+        else:
+            lead_shape = data.shape[:-spatial]
+            total_planes = int(np.prod(lead_shape))
+            indices = np.linspace(0, total_planes - 1, min(_MAX_STACK_SLICES, total_planes), dtype=int)
+            chunks = []
+            for flat_idx in indices:
+                multi = np.unravel_index(int(flat_idx), lead_shape)
+                plane = np.asarray(data[multi])
+                if layer.rgb and plane.ndim >= 3 and plane.shape[-1] in (3, 4):
+                    plane = plane[..., :3].mean(axis=-1)
+                chunks.append(plane.ravel())
+            values = np.concatenate(chunks) if chunks else np.empty(0, dtype=np.float64)
+
+    arr_f = np.asarray(values, dtype=np.float64)
+    if arr_f.size == 0:
+        return arr_f
+    return arr_f[np.isfinite(arr_f)]
+
+
+def compute_saturation_stats(values: np.ndarray, black: float, white: float,
+                             sensor_max: float | None = None) -> dict[str, float | None]:
+    """Compute display clipping vs true acquisition saturation percentages."""
+    total = int(values.size)
+    if total == 0:
+        return {
+            'total': 0,
+            'below_black_pct': 0.0,
+            'display_clipped_pct': 0.0,
+            'sensor_saturated_pct': 0.0 if sensor_max is not None else None,
+            'sensor_max': sensor_max,
+        }
+    below_black = float(np.count_nonzero(values <= black)) / total * 100.0
+    clipped = float(np.count_nonzero(values >= white)) / total * 100.0
+    sensor_sat = None
+    if sensor_max is not None:
+        sensor_sat = float(np.count_nonzero(values >= sensor_max)) / total * 100.0
+    return {
+        'total': total,
+        'below_black_pct': below_black,
+        'display_clipped_pct': clipped,
+        'sensor_saturated_pct': sensor_sat,
+        'sensor_max': sensor_max,
+    }
+
+
+def _build_display_colormap(base_cmap: Colormap, *, invert: bool, saturation_warning: bool,
+                            contrast_limits: tuple[float, float], sensor_max: float | None) -> Colormap:
+    """Build a derived colormap supporting inversion and saturation/clipping warning."""
+    if not invert and not saturation_warning:
+        return base_cmap
+    n = 256
+    t = np.linspace(0.0, 1.0, n)
+    colors = np.asarray(base_cmap.map(t), dtype=np.float32).copy()
+    if invert:
+        colors[:, :3] = colors[::-1, :3]
+    if saturation_warning:
+        # Below black point -> crisp blue; display clipped (>= white) -> bright red.
+        colors[0] = np.array([0.12, 0.42, 1.0, 1.0], dtype=np.float32)
+        colors[-1] = np.array([1.0, 0.14, 0.14, 1.0], dtype=np.float32)
+        # If true sensor saturation falls inside or at the top of the display window,
+        # highlight sensor-saturated intensities in distinct magenta.
+        black, white = contrast_limits
+        if sensor_max is not None and white > black and black < sensor_max <= white:
+            frac = (sensor_max - black) / (white - black)
+            idx = int(np.clip(round(frac * (n - 1)), 1, n - 1))
+            colors[idx:] = np.array([1.0, 0.0, 0.9, 1.0], dtype=np.float32)
+    suffix = ('_inv' if invert else '') + ('_sat' if saturation_warning else '')
+    return Colormap(colors=colors, name=f'{base_cmap.name}{suffix}')
+
+
 class ContrastPlot(QLabel):
-    """A transfer curve with two draggable intensity limits."""
+    """A real pixel intensity histogram combined with a draggable gamma transfer curve."""
 
     zoom_changed = Signal()
+    stats_updated = Signal(dict)
 
-    def __init__(self, layer, parent=None):
+    def __init__(self, layer, parent=None, *, roi_mask_provider=None):
         super().__init__(parent)
         self.layer = layer
+        self._roi_mask_provider = roi_mask_provider
         self._render_timer = QTimer(self)
         self._render_timer.setSingleShot(True)
         self._render_timer.timeout.connect(self._render)
         self._drag_index = None
         self._drag_domain = None
-        self.setFixedHeight(108)
+        self._log_scale = False
+        self._scope = 'frame'  # 'frame' | 'stack' | 'roi'
+        self._saturation_warning = False
+        self._hist_cache_key = None
+        self._hist_counts = None
+        self._hist_edges = None
+        self._cached_samples = None
+        self._samples_key = None
+        self._last_stats = None
+        self.setFixedHeight(114)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setCursor(Qt.CursorShape.SizeHorCursor)
         self.setToolTip('Scroll to zoom the horizontal axis. Drag the black or white marker to adjust its limit.')
+
+    @property
+    def log_scale(self) -> bool:
+        return self._log_scale
+
+    def set_log_scale(self, enabled: bool):
+        enabled = bool(enabled)
+        if enabled != self._log_scale:
+            self._log_scale = enabled
+            self.request_render()
+
+    @property
+    def scope(self) -> str:
+        return self._scope
+
+    def set_scope(self, scope: str):
+        if scope in ('frame', 'stack', 'roi') and scope != self._scope:
+            self._scope = scope
+            self.invalidate_histogram()
+            self.request_render()
+
+    def set_saturation_warning(self, enabled: bool):
+        enabled = bool(enabled)
+        if enabled != self._saturation_warning:
+            self._saturation_warning = enabled
+            self.request_render()
+
+    def invalidate_histogram(self):
+        self._hist_cache_key = None
+        self._samples_key = None
+
+    def _current_samples(self) -> np.ndarray:
+        roi_mask = None
+        roi_id = None
+        if self._scope == 'roi' and self._roi_mask_provider is not None:
+            roi_mask, roi_id = self._roi_mask_provider(self.layer)
+        try:
+            sliced = getattr(self.layer._slice, 'image', None)
+            slice_id = id(sliced.raw) if sliced is not None and sliced.raw is not None else None
+        except Exception:
+            slice_id = None
+        key = (self._scope, slice_id, id(self.layer.data), roi_id)
+        if key != self._samples_key or self._cached_samples is None:
+            self._cached_samples = sample_layer_pixels(self.layer, self._scope, roi_mask)
+            self._samples_key = key
+            self._hist_cache_key = None
+        return self._cached_samples
+
+    def _compute_histogram(self, lo: float, hi: float, bins: int = 128):
+        samples = self._current_samples()
+        key = (self._samples_key, round(float(lo), 9), round(float(hi), 9), bins)
+        if key != self._hist_cache_key:
+            if samples.size > 0 and hi > lo:
+                counts, edges = np.histogram(samples, bins=bins, range=(float(lo), float(hi)))
+            else:
+                counts = np.zeros(bins, dtype=np.int64)
+                edges = np.linspace(float(lo), float(hi), bins + 1)
+            self._hist_counts = counts
+            self._hist_edges = edges
+            self._hist_cache_key = key
+        return self._hist_counts, self._hist_edges, samples
 
     def _plot_rect(self):
         return QRectF(7, 9, max(1, self.width() - 14), self.height() - 32)
@@ -111,6 +318,8 @@ class ContrastPlot(QLabel):
     def _x_for_value(self, value, rect=None, domain=None):
         rect = self._plot_rect() if rect is None else rect
         lo, hi = self._domain() if domain is None else domain
+        if hi == lo:
+            return rect.left()
         return rect.left() + (value - lo) / (hi - lo) * rect.width()
 
     # Keep Qt's paint path native. On Windows, PySide can crash resolving a
@@ -156,19 +365,72 @@ class ContrastPlot(QLabel):
         text = palette.color(QPalette.ColorRole.Text)
         color = QColor(readable_channel_color(_colormap_color(self.layer), palette))
         grid = QColor(text)
-        grid.setAlpha(65)
+        grid.setAlpha(55)
         painter.fillRect(rect, background)
+
+        # Draw real grayscale intensity histogram behind the transfer curve.
+        counts, edges, samples = self._compute_histogram(lo, hi, bins=128)
+        sensor_max = _sensor_saturation_threshold(self.layer)
+        stats = compute_saturation_stats(samples, black, white, sensor_max)
+        if stats != self._last_stats:
+            self._last_stats = stats
+            self.stats_updated.emit(stats)
+
+        if counts is not None and counts.size > 0 and counts.max() > 0:
+            heights = np.log10(counts.astype(np.float64) + 1.0) if self._log_scale else counts.astype(np.float64)
+            peak = float(heights.max())
+            if peak > 0:
+                norm_h = heights / peak
+                hist_fill = QColor(color)
+                hist_fill.setAlpha(85 if background.lightness() > 128 else 95)
+                under_fill = QColor('#2563eb')
+                under_fill.setAlpha(155)
+                clip_fill = QColor('#ef4444')
+                clip_fill.setAlpha(165)
+                sat_fill = QColor('#d946ef')
+                sat_fill.setAlpha(190)
+                bin_w = rect.width() / len(norm_h)
+                painter.setPen(Qt.PenStyle.NoPen)
+                for idx, h_frac in enumerate(norm_h):
+                    if h_frac <= 0:
+                        continue
+                    bx = rect.left() + idx * bin_w
+                    bh = h_frac * (rect.height() - 2)
+                    by = rect.bottom() - bh
+                    mid = 0.5 * (edges[idx] + edges[idx + 1])
+                    if self._saturation_warning:
+                        if sensor_max is not None and edges[idx + 1] >= sensor_max:
+                            painter.setBrush(sat_fill)
+                        elif mid >= white:
+                            painter.setBrush(clip_fill)
+                        elif mid <= black:
+                            painter.setBrush(under_fill)
+                        else:
+                            painter.setBrush(hist_fill)
+                    else:
+                        painter.setBrush(hist_fill)
+                    painter.drawRect(QRectF(bx, by, max(1.0, bin_w + 0.35), bh))
+        elif self._scope == 'roi' and samples.size == 0:
+            hint = QColor(text)
+            hint.setAlpha(130)
+            painter.setPen(hint)
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, 'No ROI selected')
+
+        # Grid and frame
         painter.setPen(QPen(grid, 0.8))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRect(rect)
         for fraction in (0.25, 0.5, 0.75):
             x = rect.left() + fraction * rect.width()
             painter.drawLine(QPointF(x, rect.top()), QPointF(x, rect.bottom()))
         painter.drawLine(QPointF(rect.left(), rect.center().y()), QPointF(rect.right(), rect.center().y()))
 
+        # Gamma transfer curve
         transition_start, transition_end = max(lo, black), min(hi, white)
         values = (np.r_[lo, np.linspace(transition_start, transition_end, 100), hi]
                   if transition_start < transition_end else np.array([lo, hi]))
-        y_values = np.clip((values - black) / (white - black), 0, 1) ** self.layer.gamma
+        denom = max(white - black, 1e-12)
+        y_values = np.clip((values - black) / denom, 0, 1) ** self.layer.gamma
         curve = QPainterPath()
         for index, (value, normalized) in enumerate(zip(values, y_values)):
             point = QPointF(self._x_for_value(value, rect, (lo, hi)), rect.bottom() - normalized * rect.height())
@@ -176,9 +438,16 @@ class ContrastPlot(QLabel):
                 curve.moveTo(point)
             else:
                 curve.lineTo(point)
-        painter.setPen(QPen(color, 1.6))
+        painter.setPen(QPen(color, 1.8))
         painter.drawPath(curve)
 
+        # True sensor max marker line if inside domain
+        if sensor_max is not None and lo < sensor_max <= hi and self._saturation_warning:
+            sx = self._x_for_value(sensor_max, rect, (lo, hi))
+            painter.setPen(QPen(QColor('#d946ef'), 1.2, Qt.PenStyle.DashLine))
+            painter.drawLine(QPointF(sx, rect.top()), QPointF(sx, rect.bottom()))
+
+        # Black & white markers
         for value, fill in ((black, QColor('#161a20')), (white, QColor('#f4f6f8'))):
             if not lo <= value <= hi:
                 continue
@@ -191,10 +460,18 @@ class ContrastPlot(QLabel):
                 QPointF(x - 5, rect.top() - 4), QPointF(x + 5, rect.top() - 4), QPointF(x, rect.top() + 6),
             ]))
 
-        painter.setPen(text)
+        # Subtle mode tag inside plot top-right ("Log" / "Lin")
         font = painter.font()
         font.setPointSizeF(max(7.0, font.pointSizeF() - 1))
         painter.setFont(font)
+        tag = 'Log' if self._log_scale else 'Lin'
+        tag_color = QColor(text)
+        tag_color.setAlpha(140)
+        painter.setPen(tag_color)
+        painter.drawText(QRectF(rect.right() - 26, rect.top() + 2, 24, 13), Qt.AlignmentFlag.AlignRight, tag)
+
+        # Axis labels
+        painter.setPen(text)
         for fraction in (0.0, 0.5, 1.0):
             value = lo + fraction * (hi - lo)
             x = rect.left() + fraction * rect.width()
@@ -279,10 +556,21 @@ class ContrastPlot(QLabel):
 class ChannelControls(QFrame):
     copy_requested = Signal(object)
 
-    def __init__(self, layer, presentation, parent=None):
+    def __init__(self, layer, presentation, parent=None, *, roi_mask_provider=None):
         super().__init__(parent)
         self.layer = layer
         self.presentation = presentation
+        self._updating_colormap = False
+        if layer not in _INITIAL_STATE:
+            _INITIAL_STATE[layer] = {
+                'contrast_limits': tuple(layer.contrast_limits),
+                'gamma': float(layer.gamma),
+                'opacity': float(layer.opacity),
+                'colormap': layer.colormap,
+            }
+        _BASE_COLORMAPS.setdefault(layer, layer.colormap)
+        flags = _DISPLAY_FLAGS.setdefault(layer, {'invert': False, 'saturation': False, 'log': False, 'scope': 'frame'})
+
         self._initial_range_timer = QTimer(self)
         self._initial_range_timer.setSingleShot(True)
         self._initial_range_timer.timeout.connect(self._initialize_range)
@@ -293,11 +581,14 @@ class ChannelControls(QFrame):
             QToolButton#channelLutHeader:hover { background: palette(alternate-base); }
             QLineEdit[limitField="true"] { border: 1px solid palette(mid); border-radius: 3px; padding: 2px 4px; }
             QLineEdit[limitField="true"]:focus { border-color: palette(highlight); }
+            QToolButton[histToggle="true"] { font-size: 10px; padding: 1px 4px; border: 1px solid palette(mid); border-radius: 3px; }
+            QToolButton[histToggle="true"]:checked { background: palette(highlight); color: palette(highlighted-text); }
         ''')
         layout = QVBoxLayout(self)
         layout.setContentsMargins(7, 5, 7, 6)
         layout.setSpacing(3)
         header = QHBoxLayout()
+        header.setSpacing(2)
         self.header = QToolButton()
         self.header.setObjectName('channelLutHeader')
         self.header.setCheckable(True)
@@ -347,8 +638,14 @@ class ChannelControls(QFrame):
             limits.addWidget(field, 1)
             self.limit_fields.append(field)
         body_layout.addLayout(limits)
-        self.plot = ContrastPlot(layer)
+
+        self.plot = ContrastPlot(layer, roi_mask_provider=roi_mask_provider)
+        self.plot.set_log_scale(flags['log'])
+        self.plot.set_scope(flags['scope'])
+        self.plot.set_saturation_warning(flags['saturation'])
+        self.plot.stats_updated.connect(self._update_sat_badge)
         body_layout.addWidget(self.plot)
+
         self.pan_bar = QScrollBar(Qt.Orientation.Horizontal)
         self.pan_bar.setAccessibleName('LUT intensity range')
         self.pan_bar.setToolTip('Drag to move across the intensity range after zooming in')
@@ -356,6 +653,80 @@ class ChannelControls(QFrame):
         self.plot.zoom_changed.connect(self._sync_pan_bar)
         self.pan_bar.valueChanged.connect(self._pan_plot)
         self._sync_pan_bar()
+
+        # Compact histogram & display options strip
+        hist_row = QHBoxLayout()
+        hist_row.setContentsMargins(0, 0, 0, 0)
+        hist_row.setSpacing(3)
+
+        self.log_button = QToolButton()
+        self.log_button.setText('Log')
+        self.log_button.setProperty('histToggle', True)
+        self.log_button.setCheckable(True)
+        self.log_button.setChecked(flags['log'])
+        self.log_button.setToolTip('Switch histogram vertical axis between Linear and Log')
+        self.log_button.toggled.connect(self._toggle_log)
+        hist_row.addWidget(self.log_button)
+
+        self.scope_combo = QComboBox()
+        self.scope_combo.setAccessibleName('Histogram scope')
+        self.scope_combo.setToolTip('Histogram sampling scope: Current Frame, Entire Stack, or Selected ROI')
+        self.scope_combo.addItem('Frame', 'frame')
+        self.scope_combo.addItem('Stack', 'stack')
+        self.scope_combo.addItem('ROI', 'roi')
+        idx = self.scope_combo.findData(flags['scope'])
+        if idx >= 0:
+            self.scope_combo.setCurrentIndex(idx)
+        self.scope_combo.setMaximumHeight(21)
+        self.scope_combo.currentIndexChanged.connect(self._scope_changed)
+        hist_row.addWidget(self.scope_combo)
+
+        self.percentile_button = QToolButton()
+        self.percentile_button.setText('%')
+        self.percentile_button.setProperty('histToggle', True)
+        self.percentile_button.setToolTip('Auto-contrast by intensity percentile')
+        pct_menu = QMenu(self.percentile_button)
+        for lo_p, hi_p in ((0.1, 99.9), (0.5, 99.5), (1.0, 99.0), (2.0, 98.0), (0.01, 99.99)):
+            act = pct_menu.addAction(f'{lo_p:g}% – {hi_p:g}%')
+            act.triggered.connect(lambda _c=False, a=lo_p, b=hi_p: self.apply_percentile(a, b))
+        pct_menu.addSeparator()
+        pct_menu.addAction('Custom Percentile…', self._custom_percentile)
+        self.percentile_button.setMenu(pct_menu)
+        self.percentile_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        hist_row.addWidget(self.percentile_button)
+
+        self.sat_button = QToolButton()
+        self.sat_button.setText('Sat')
+        self.sat_button.setProperty('histToggle', True)
+        self.sat_button.setCheckable(True)
+        self.sat_button.setChecked(flags['saturation'])
+        self.sat_button.setToolTip('Saturation Warning: highlight below-black (blue), display-clipped (red), and true sensor-saturated (magenta) pixels')
+        self.sat_button.toggled.connect(self._toggle_saturation)
+        hist_row.addWidget(self.sat_button)
+
+        self.invert_button = QToolButton()
+        self.invert_button.setText('Inv')
+        self.invert_button.setProperty('histToggle', True)
+        self.invert_button.setCheckable(True)
+        self.invert_button.setChecked(flags['invert'])
+        self.invert_button.setToolTip('Invert channel colormap')
+        self.invert_button.toggled.connect(self._toggle_invert)
+        hist_row.addWidget(self.invert_button)
+
+        self.reset_button = QToolButton()
+        self.reset_button.setText('Reset')
+        self.reset_button.setProperty('histToggle', True)
+        self.reset_button.setToolTip('Restore initial LUT limits, gamma, opacity, and colormap')
+        self.reset_button.clicked.connect(self.reset_display)
+        hist_row.addWidget(self.reset_button)
+
+        hist_row.addStretch(1)
+        body_layout.addLayout(hist_row)
+
+        self.sat_label = QLabel()
+        self.sat_label.setStyleSheet('font-size: 10px; padding: 1px 2px;')
+        self.sat_label.hide()
+        body_layout.addWidget(self.sat_label)
 
         parameters = QGridLayout()
         parameters.setContentsMargins(0, 0, 0, 0)
@@ -379,8 +750,141 @@ class ChannelControls(QFrame):
         self.layer.events.gamma.connect(self._sync_gamma)
         self.layer.events.opacity.connect(self._sync_opacity)
         self.layer.events.colormap.connect(self._sync_colormap)
+        self.layer.events.set_data.connect(self._on_slice_or_data)
         self.refresh_title()
         self._sync_limits()
+
+    def _on_slice_or_data(self, event=None):
+        self.plot.invalidate_histogram()
+        self.plot.request_render()
+
+    def refresh_histogram(self):
+        self.plot.invalidate_histogram()
+        self.plot.request_render()
+
+    def _toggle_log(self, checked):
+        _DISPLAY_FLAGS[self.layer]['log'] = bool(checked)
+        self.plot.set_log_scale(checked)
+
+    def _scope_changed(self, index):
+        scope = self.scope_combo.itemData(index) or 'frame'
+        _DISPLAY_FLAGS[self.layer]['scope'] = scope
+        self.plot.set_scope(scope)
+
+    def _toggle_saturation(self, checked):
+        _DISPLAY_FLAGS[self.layer]['saturation'] = bool(checked)
+        self.plot.set_saturation_warning(checked)
+        self._apply_display_colormap()
+        if self.plot._last_stats is not None:
+            self._update_sat_badge(self.plot._last_stats)
+
+    def _toggle_invert(self, checked):
+        _DISPLAY_FLAGS[self.layer]['invert'] = bool(checked)
+        self._apply_display_colormap()
+
+    def _apply_display_colormap(self):
+        flags = _DISPLAY_FLAGS.get(self.layer, {'invert': False, 'saturation': False})
+        base = _BASE_COLORMAPS.get(self.layer, self.layer.colormap)
+        sensor_max = _sensor_saturation_threshold(self.layer)
+        derived = _build_display_colormap(
+            base,
+            invert=flags['invert'],
+            saturation_warning=flags['saturation'],
+            contrast_limits=tuple(self.layer.contrast_limits),
+            sensor_max=sensor_max,
+        )
+        if derived is not self.layer.colormap:
+            self._updating_colormap = True
+            try:
+                self.layer.colormap = derived
+            finally:
+                self._updating_colormap = False
+
+    def _update_sat_badge(self, stats: dict):
+        show = self.sat_button.isChecked()
+        if not show or stats.get('total', 0) == 0:
+            self.sat_label.hide()
+            return
+        parts = [
+            f"Under: {stats['below_black_pct']:.2f}%",
+            f"Clip: {stats['display_clipped_pct']:.2f}%",
+        ]
+        sensor_sat = stats.get('sensor_saturated_pct')
+        if sensor_sat is not None:
+            smax = stats.get('sensor_max')
+            bits_tag = f' ({int(round(np.log2(smax + 1)))}-bit)' if smax and smax > 0 else ''
+            parts.append(f"Sensor Sat{bits_tag}: {sensor_sat:.2f}%")
+        self.sat_label.setText(' · '.join(parts))
+        if sensor_sat and sensor_sat > 0:
+            self.sat_label.setStyleSheet('font-size: 10px; color: #d946ef; font-weight: 600; padding: 1px 2px;')
+        elif stats['display_clipped_pct'] > 0:
+            self.sat_label.setStyleSheet('font-size: 10px; color: #ef4444; padding: 1px 2px;')
+        else:
+            self.sat_label.setStyleSheet('font-size: 10px; padding: 1px 2px;')
+        self.sat_label.show()
+
+    def apply_percentile(self, low_pct: float, high_pct: float):
+        samples = self.plot._current_samples()
+        if samples.size == 0:
+            return
+        lo, hi = np.percentile(samples, [low_pct, high_pct])
+        if not np.isfinite(lo) or not np.isfinite(hi):
+            return
+        if hi <= lo:
+            hi = lo + (1.0 if np.issubdtype(self.layer.dtype, np.integer) else max(1e-6, abs(lo) * 0.01))
+        _INITIALIZED_RANGES.add(self.layer)
+        if self.layer.auto_contrast:
+            self.layer.auto_contrast = False
+        self.layer.contrast_limits = (float(lo), float(hi))
+        self._fit_plot()
+
+    def _custom_percentile(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle('Percentile Auto-Contrast')
+        form = QFormLayout(dialog)
+        lo_spin = QDoubleSpinBox(dialog)
+        lo_spin.setRange(0.0, 49.99)
+        lo_spin.setDecimals(2)
+        lo_spin.setValue(0.5)
+        lo_spin.setSuffix(' %')
+        hi_spin = QDoubleSpinBox(dialog)
+        hi_spin.setRange(50.01, 100.0)
+        hi_spin.setDecimals(2)
+        hi_spin.setValue(99.5)
+        hi_spin.setSuffix(' %')
+        form.addRow('Low percentile', lo_spin)
+        form.addRow('High percentile', hi_spin)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.apply_percentile(lo_spin.value(), hi_spin.value())
+
+    def reset_display(self):
+        state = _INITIAL_STATE.get(self.layer)
+        with QSignalBlocker(self.sat_button), QSignalBlocker(self.invert_button):
+            self.sat_button.setChecked(False)
+            self.invert_button.setChecked(False)
+        _DISPLAY_FLAGS[self.layer]['saturation'] = False
+        _DISPLAY_FLAGS[self.layer]['invert'] = False
+        self.plot.set_saturation_warning(False)
+        self.sat_label.hide()
+        if state is not None:
+            _BASE_COLORMAPS[self.layer] = state['colormap']
+            self._updating_colormap = True
+            try:
+                self.layer.colormap = state['colormap']
+            finally:
+                self._updating_colormap = False
+            self.layer.gamma = state['gamma']
+            self.layer.opacity = state['opacity']
+            self.layer.contrast_limits = state['contrast_limits']
+        else:
+            self.layer.gamma = 1.0
+            self.layer.opacity = 1.0
+            self.layer.reset_contrast_limits(mode='slice')
+        self._fit_plot()
 
     def refresh_title(self, presentation=None):
         if presentation is not None:
@@ -426,6 +930,7 @@ class ChannelControls(QFrame):
     def _initialize_range(self):
         if self.layer in _INITIALIZED_RANGES or self.layer._should_calc_clims:
             return
+        _INITIAL_STATE[self.layer]['contrast_limits'] = tuple(self.layer.contrast_limits)
         self._fit_plot()
 
     def _edit_limit(self, index, field):
@@ -441,6 +946,8 @@ class ChannelControls(QFrame):
     def _sync_limits(self, event=None):
         for field, value in zip(self.limit_fields, self.layer.contrast_limits):
             field.setText(_format_value(value))
+        if _DISPLAY_FLAGS.get(self.layer, {}).get('saturation'):
+            self._apply_display_colormap()
         self._refresh_plot()
         if self.layer.source.reader_plugin == PLUGIN_NAME and self.layer not in _INITIALIZED_RANGES:
             self._initial_range_timer.start(0)
@@ -493,6 +1000,12 @@ class ChannelControls(QFrame):
             self.opacity.setValue(self.layer.opacity)
 
     def _sync_colormap(self, event=None):
+        if not self._updating_colormap:
+            # User or code changed colormap explicitly -> store as base and re-apply modifiers.
+            _BASE_COLORMAPS[self.layer] = self.layer.colormap
+            flags = _DISPLAY_FLAGS.get(self.layer, {})
+            if flags.get('invert') or flags.get('saturation'):
+                self._apply_display_colormap()
         self.refresh_title()
         self._refresh_plot()
 
@@ -504,6 +1017,7 @@ class ChannelControls(QFrame):
         self.layer.events.gamma.disconnect(self._sync_gamma)
         self.layer.events.opacity.disconnect(self._sync_opacity)
         self.layer.events.colormap.disconnect(self._sync_colormap)
+        self.layer.events.set_data.disconnect(self._on_slice_or_data)
         self.colormap.disconnect_widget_controls()
 
 
@@ -512,8 +1026,9 @@ class LutPanel(QScrollArea):
 
     copy_requested = Signal(object)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, roi_mask_provider=None):
         super().__init__(parent)
+        self._roi_mask_provider = roi_mask_provider
         self.setWidgetResizable(True)
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -532,6 +1047,15 @@ class LutPanel(QScrollArea):
         self._inactive = {}
         self._expanded = WeakKeyDictionary()
 
+    def set_roi_mask_provider(self, provider):
+        self._roi_mask_provider = provider
+        for card in self.cards.values():
+            card.plot._roi_mask_provider = provider
+
+    def refresh_histograms(self):
+        for card in self.cards.values():
+            card.refresh_histogram()
+
     def set_layers(self, layers, *, retained=()):
         layers = tuple(layers)
         presentations = channel_presentations(layers)
@@ -546,10 +1070,11 @@ class LutPanel(QScrollArea):
         for layer in layers:
             card = self.cards.get(layer) or self._inactive.pop(layer, None)
             if card is None:
-                card = ChannelControls(layer, presentations[layer])
+                card = ChannelControls(layer, presentations[layer], roi_mask_provider=self._roi_mask_provider)
                 card.copy_requested.connect(self.copy_requested.emit)
                 card.header.setChecked(self._expanded.get(layer, True))
             else:
+                card.plot._roi_mask_provider = self._roi_mask_provider
                 card.refresh_title(presentations[layer])
             if changed:
                 self.cards[layer] = card

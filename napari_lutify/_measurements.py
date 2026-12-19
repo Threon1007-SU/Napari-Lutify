@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from math import atan2, degrees, floor, log10
+from math import acos, atan2, degrees, floor, log10, pi
 from weakref import WeakKeyDictionary
 
 import numpy as np
@@ -14,26 +14,97 @@ from napari.utils.notifications import show_warning
 from napari.utils.theme import get_theme
 from qtpy.QtCore import QEvent, QObject, QPointF, QSize, Qt, QTimer, Signal
 from qtpy.QtGui import QPainterPath, QPolygonF
-from qtpy.QtWidgets import QApplication, QHBoxLayout, QMenu, QToolButton, QWidget
+from qtpy.QtWidgets import (
+    QApplication, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout,
+    QGridLayout, QHBoxLayout, QInputDialog, QMenu, QSpinBox, QToolButton, QWidget,
+)
+from skimage.measure import find_contours
+from skimage.segmentation import flood
 from vispy.scene import Node
 from vispy.scene.visuals import Line
 
-from ._fluorescence import ProfileDialog, area_samples, channel_means, line_profile, mean_label
+from ._fluorescence import ProfileDialog, _region, area_samples, channel_means, line_profile, mean_label
 from ._icons import tool_icon
 from ._reader import PLUGIN_NAME, lutify_metadata
 
 
+_SELECT_MODES = {
+    'select_single': 'Single Select',
+    'select_multi': 'Multi-Select',
+    'select_box': 'Box Select',
+}
+
 _TOOL_GROUPS = {
     'line': ('Line', 'line', {
-        'ruler': 'Ruler', 'line_mean': 'Line Mean Intensity', 'profile': 'Intensity Profile',
+        'ruler': 'Ruler',
+        'line_mean': 'Line Mean Intensity',
+        'profile': 'Intensity Profile',
+        'polyline': 'Polyline Length',
+        'kymograph': 'Kymograph',
     }),
     'lasso': ('Lasso', 'polygon_lasso', {
-        'area': 'Area', 'area_mean': 'Area Mean Intensity',
+        'area': 'Area',
+        'area_mean': 'Area Mean Intensity',
+        'area_perimeter': 'Perimeter & Mean',
+        'area_intden': 'Integrated Density',
+    }),
+    'rectangle': ('Rectangle', 'rectangle', {
+        'rect': 'Rectangle',
+        'square': 'Square',
+        'rect_fixed': 'Fixed-Size Rectangle…',
+    }),
+    'ellipse': ('Ellipse', 'ellipse', {
+        'ellipse': 'Ellipse',
+        'circle': 'Circle',
+        'circle_fixed': 'Fixed-Radius Circle…',
+    }),
+    'brush': ('Brush', 'brush', {
+        'brush_paint': 'Brush (Paint Labels)',
+        'brush_erase': 'Eraser',
+        'brush_fill': 'Flood Fill',
+    }),
+    'wand': ('Magic Wand', 'magic_wand', {
+        'wand_intensity': 'Magic Wand (Similar Intensity)',
+        'wand_connected': 'Magic Wand (Connected Region)',
+        'wand_settings': 'Magic Wand Tolerance…',
+    }),
+    'crop': ('Crop', 'crop', {
+        'crop_single': 'Crop Region',
+        'crop_batch': 'Batch Crop Open Files',
+    }),
+    'angle': ('Angle', 'angle', {
+        'angle': 'Angle Measurement',
+    }),
+    'counter': ('Counter', 'counter', {
+        'count_manual': 'Manual Counter',
+        'count_category': 'Category Counter…',
+    }),
+    'text': ('Text', 'text', {
+        'text_label': 'Text Annotation',
+        'text_arrow': 'Arrow Annotation',
+        'text_number': 'Numbered Callout',
+    }),
+    'eyedropper': ('Eyedropper', 'eyedropper', {
+        'eye_pixel': 'Pixel Intensity',
+        'eye_local_mean': 'Local Mean Intensity (5×5)',
     }),
 }
-_LASSO_TOOLS = _TOOL_GROUPS['lasso'][2]
-_INTENSITY_TOOLS = {'line_mean', 'profile', 'area_mean'}
+_SPLIT_GROUPS = ('line', 'lasso')
+_LASSO_TOOLS = set(_TOOL_GROUPS['lasso'][2])
+_LINE_TWO_POINT_TOOLS = {'ruler', 'line_mean', 'profile', 'kymograph', 'text_arrow'}
+_POLYLINE_TOOLS = {'polyline'}
+_DRAG_BOX_TOOLS = {'rect', 'square', 'ellipse', 'circle', 'crop_single', 'crop_batch'}
+_SINGLE_CLICK_TOOLS = {
+    'rect_fixed', 'circle_fixed', 'wand_intensity', 'wand_connected',
+    'count_manual', 'count_category', 'text_label', 'text_number',
+    'eye_pixel', 'eye_local_mean',
+}
+_BRUSH_TOOLS = {'brush_paint', 'brush_erase', 'brush_fill'}
+_CLOSED_POLYGON_MODES = _LASSO_TOOLS | {'rect', 'square', 'rect_fixed', 'ellipse', 'circle', 'circle_fixed',
+                                        'wand_intensity', 'wand_connected'}
+_INTENSITY_TOOLS = {'line_mean', 'profile', 'area_mean', 'area_perimeter', 'area_intden', 'eye_pixel', 'eye_local_mean'}
 _SELECTION_COLOR = '#55baff'
+_COUNTER_COLORS = ('#facc15', '#22c55e', '#38bdf8', '#f97316', '#e879f9', '#fb7185')
 
 # Keep watching measured sources while the dock is hidden, without holding
 # arrays or layer objects alive. A data event also covers notified in-place edits.
@@ -57,7 +128,6 @@ def _pixel_sizes(layer):
         return np.asarray(sizes, dtype=float)
     sizes = np.full(layer.ndim, np.nan)
     if layer.source.reader_plugin == PLUGIN_NAME and layer.source.path:
-        # Older versions passed the file calibration through napari's layer units.
         for axis, (scale, unit) in enumerate(zip(layer.scale, layer.units)):
             try:
                 sizes[axis] = (scale * unit).to('micrometer').magnitude
@@ -94,6 +164,90 @@ def _polygon_area(points):
                     for other, other_area, _ in contours)
         total += area if depth % 2 == 0 else -area
     return total
+
+
+def magic_wand_segment(
+    plane: np.ndarray,
+    seed_yx: tuple[int, int],
+    *,
+    tolerance: float = 50.0,
+    mode: str = 'intensity',
+    connectivity: int = 1,
+    simplify_epsilon: float = 1.0,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Segment a connected region from a seed pixel using intensity tolerance or connected component.
+
+    Returns (boolean_mask, outer_contour_yx_or_None).
+    """
+    arr = np.asarray(plane, dtype=np.float64)
+    if arr.ndim == 3:
+        arr = arr[..., :3].mean(axis=-1)
+    h, w = arr.shape[:2]
+    sy = int(np.clip(round(seed_yx[0]), 0, h - 1))
+    sx = int(np.clip(round(seed_yx[1]), 0, w - 1))
+    if mode == 'connected':
+        # Connected foreground above half of seed value or exact matching label
+        seed_val = float(arr[sy, sx])
+        if np.issubdtype(plane.dtype, np.integer) and arr.max() <= 1024 and len(np.unique(arr)) <= 64:
+            mask = flood(arr, (sy, sx), tolerance=0.0, connectivity=connectivity)
+        else:
+            thresh = max(float(np.median(arr)), seed_val - abs(float(tolerance)))
+            binary = (arr >= thresh).astype(np.uint8)
+            if binary[sy, sx] == 0:
+                binary = (arr < thresh).astype(np.uint8)
+            mask = flood(binary, (sy, sx), tolerance=0, connectivity=connectivity)
+    else:
+        mask = flood(arr, (sy, sx), tolerance=max(0.0, float(tolerance)), connectivity=connectivity)
+
+    if not mask.any():
+        return mask, None
+    padded = np.pad(mask.astype(np.uint8), 1, mode='constant', constant_values=0)
+    contours = find_contours(padded, 0.5)
+    if not contours:
+        return mask, None
+    best = max(contours, key=len) - 1.0
+    if simplify_epsilon > 0 and len(best) > 8:
+        simplified = rdp(best, epsilon=simplify_epsilon)
+        if len(simplified) >= 3:
+            best = simplified
+    return mask, best
+
+
+def _rect_polygon(p0: np.ndarray, p1: np.ndarray, *, square: bool = False) -> np.ndarray:
+    dy = p1[0] - p0[0]
+    dx = p1[1] - p0[1]
+    if square:
+        side = max(abs(dy), abs(dx))
+        dy = side if dy >= 0 else -side
+        dx = side if dx >= 0 else -side
+    y0, x0 = p0[0], p0[1]
+    y1, x1 = y0 + dy, x0 + dx
+    return np.array([[y0, x0], [y0, x1], [y1, x1], [y1, x0]], dtype=float)
+
+
+def _ellipse_polygon(p0: np.ndarray, p1: np.ndarray, *, circle: bool = False, n_pts: int = 48) -> np.ndarray:
+    dy = p1[0] - p0[0]
+    dx = p1[1] - p0[1]
+    if circle:
+        side = max(abs(dy), abs(dx))
+        dy = side if dy >= 0 else -side
+        dx = side if dx >= 0 else -side
+    cy = p0[0] + dy / 2.0
+    cx = p0[1] + dx / 2.0
+    ry = abs(dy) / 2.0
+    rx = abs(dx) / 2.0
+    theta = np.linspace(0.0, 2.0 * pi, n_pts, endpoint=False)
+    return np.column_stack([cy + ry * np.sin(theta), cx + rx * np.cos(theta)])
+
+
+def _angle_degrees(p0: np.ndarray, vertex: np.ndarray, p2: np.ndarray) -> float:
+    v1 = np.asarray(p0, dtype=float) - np.asarray(vertex, dtype=float)
+    v2 = np.asarray(p2, dtype=float) - np.asarray(vertex, dtype=float)
+    n1, n2 = np.linalg.norm(v1), np.linalg.norm(v2)
+    if n1 == 0 or n2 == 0:
+        return 0.0
+    cos_a = float(np.clip(np.dot(v1, v2) / (n1 * n2), -1.0, 1.0))
+    return degrees(acos(cos_a))
 
 
 class _Calibration:
@@ -181,6 +335,8 @@ class _Trace:
     channel_names: tuple = ()
     revisions: tuple = ()
     samples: tuple = ()
+    color: str | None = None
+    mask: np.ndarray | None = None
 
     @property
     def stale(self):
@@ -188,17 +344,22 @@ class _Trace:
 
     @property
     def time_series(self):
-        # Sample slots refer to the recorded layer order and RGB component,
-        # never to mutable display names.
         return tuple((frame, self.channel_names[slot], value) for frame, slot, value in self.samples)
 
     def size(self, physical_units):
-        area = self.mode == 'area'
+        area = self.mode in _CLOSED_POLYGON_MODES
+        if self.mode == 'angle':
+            return (_angle_degrees(self.points[0], self.points[1], self.points[2]) if len(self.points) >= 3 else 0.0), '°'
+        if self.mode == 'polyline':
+            if physical_units and self.physical_size is not None:
+                return self.physical_size, 'µm'
+            diffs = np.diff(self.points, axis=0)
+            return float(np.linalg.norm(diffs, axis=1).sum()) if len(diffs) else 0.0, 'px'
         if physical_units and self.physical_size is not None:
             return self.physical_size, 'µm²' if area else 'µm'
         if area:
             return self.pixel_area, 'px²'
-        return np.linalg.norm(self.points[1] - self.points[0]), 'px'
+        return float(np.linalg.norm(self.points[1] - self.points[0])) if len(self.points) >= 2 else 0.0, 'px'
 
     def profile_data(self, physical_units):
         fractions, results = self.profile
@@ -220,6 +381,7 @@ class _PointerGesture:
     draw_lasso: bool
     captured: bool
     dragged: bool = False
+    draw_box: bool = False
 
 
 class _Mark:
@@ -235,8 +397,8 @@ class _Mark:
             visual.order = order
             visual.set_gl_state('translucent', depth_test=False)
 
-    def set_data(self, segments, label, label_pos, angle=0, *, selected=False):
-        color = _SELECTION_COLOR if selected else 'white'
+    def set_data(self, segments, label, label_pos, angle=0, *, selected=False, custom_color=None):
+        color = _SELECTION_COLOR if selected else (custom_color or 'white')
         self.outline.set_data(pos=segments, width=5 if selected else 4)
         self.line.set_data(pos=segments, color=color, width=3 if selected else 2)
         self.text.text = self.shadow.text = label
@@ -277,10 +439,16 @@ class SuspendedMeasurements:
 
 
 class MeasurementOverlay(QObject):
-    """Scale bars and temporary line or polygon measurements for the 2D viewer."""
+    """Scale bars, Illustrator-style professional tools, and ROI overlays for the 2D viewer."""
 
     tile_requested = Signal(object, object)
     results_changed = Signal()
+    cursor_hovered = Signal(object, object, object)    # (tile_key, data_yx, world_yx)
+    roi_created = Signal(dict)                         # geometry payload for ROI Manager
+    kymograph_requested = Signal(object, object)       # (measured_tile, points_yx)
+    crop_requested = Signal(object, bool)              # ((y0, y1, x0, x1), is_batch)
+    brush_tool_requested = Signal(str)                 # 'paint' | 'erase' | 'fill'
+    eyedropper_sampled = Signal(object, object, str)   # (measured_tile, point_yx, mode)
 
     def __init__(self, canvas, viewer, settings, toolbar):
         super().__init__(toolbar)
@@ -292,6 +460,7 @@ class MeasurementOverlay(QObject):
         self.tiles = {}
         self.traces = WeakKeyDictionary()
         self._history = WeakKeyDictionary()
+        self._roi_overlays: list[tuple[list[np.ndarray], str, str, bool]] = []
         self.pending = None
         self.preview = None
         self._lasso_vertex_screen = None
@@ -299,7 +468,10 @@ class MeasurementOverlay(QObject):
         self._step = tuple(viewer.dims.current_step)
         self._projection_layers = set()
         self.selection_enabled = False
+        self.select_mode = 'select_single'
         self.selected_trace = None
+        self._selected_traces: set = set()
+        self._select_box_screen: tuple[np.ndarray, np.ndarray] | None = None
         self._endpoint_edit = None
         self._gesture = None
         self._pan_key = False
@@ -308,6 +480,7 @@ class MeasurementOverlay(QObject):
         self._menu_alive = True
         self.bars = []
         self.dimensions = []
+        self.roi_marks = []
         self.handles = []
         self.root = Node(parent=canvas._scene_canvas.scene)
         self.root.order = 20000
@@ -316,6 +489,15 @@ class MeasurementOverlay(QObject):
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self._draw)
 
+        # Tool parameters
+        self.wand_tolerance = 50.0
+        self.wand_connectivity = 1
+        self.fixed_rect_size = (20.0, 20.0, 'px')
+        self.fixed_circle_radius = (15.0, 'px')
+        self.counter_category = 'Default'
+        self._counter_counts: dict[str, int] = {}
+        self._callout_counter = 0
+
         self.tool_buttons = {}
         self.tool_actions = {}
         self.selected_tools = {}
@@ -323,29 +505,77 @@ class MeasurementOverlay(QObject):
         self.profile_window = None
         self._profile_trace = None
         self._split_buttons = []
+        self._toolbar_widgets = []
+
+        # Rebuild toolbar into a tidy 2-row QGridLayout while keeping select_button at itemAt(0)
+        old_layout = toolbar.layout()
+        if old_layout is not None:
+            QWidget().setLayout(old_layout)
+        grid = QGridLayout(toolbar)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(2)
+        grid.setVerticalSpacing(2)
+
+        # Item 0: Select button (with long-press Single/Multi/Box menu)
         self.select_button = QToolButton(toolbar)
         self.select_button.setObjectName('lutifySelectTool')
         self.select_button.setAccessibleName('Select')
-        self.select_button.setToolTip('Select a measurement line or outline. Press Delete to remove it.')
+        self.select_button.setToolTip('Select measurement lines or outlines (hold for Single/Multi/Box). Delete removes selection.')
         self.select_button.setCheckable(True)
-        self.select_button.setFixedSize(34, 30)
-        self.select_button.setIconSize(QSize(18, 18))
+        self.select_button.setFixedSize(30, 28)
+        self.select_button.setIconSize(QSize(16, 16))
         self.select_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        select_menu = QMenu(self.select_button)
+        self.select_actions = {}
+        for smode, stitle in _SELECT_MODES.items():
+            act = self.select_actions[smode] = select_menu.addAction(stitle)
+            act.setCheckable(True)
+            act.setChecked(smode == self.select_mode)
+            act.triggered.connect(lambda _c=False, m=smode: self._choose_select_mode(m))
+        self.select_button.setMenu(select_menu)
+        self.select_button.setPopupMode(QToolButton.ToolButtonPopupMode.DelayedPopup)
         self.select_button.toggled.connect(self._toggle_selection)
-        toolbar.layout().insertWidget(toolbar.layout().count() - 1, self.select_button)
-        for group, (label, icon, tools) in _TOOL_GROUPS.items():
-            pair = QWidget(toolbar)
-            pair_layout = QHBoxLayout(pair)
-            pair_layout.setContentsMargins(0, 0, 0, 0)
-            pair_layout.setSpacing(0)
-            button = self.tool_buttons[group] = QToolButton(pair)
-            button.setObjectName(f'lutify{label}Tool')
+        grid.addWidget(self.select_button, 0, 0)
+        self._toolbar_widgets.append(self.select_button)
+
+        # Row 0: Select, Line▾, Lasso▾, Rect, Ellipse, Brush, Wand, ⚙
+        # Row 1: Crop, Angle, Counter, Text, Eyedropper
+        placements = {
+            'line': (0, 1),
+            'lasso': (0, 2),
+            'rectangle': (0, 3),
+            'ellipse': (0, 4),
+            'brush': (0, 5),
+            'wand': (0, 6),
+            'crop': (1, 0),
+            'angle': (1, 1),
+            'counter': (1, 2),
+            'text': (1, 3),
+            'eyedropper': (1, 4),
+        }
+
+        for group, (label, _icon, tools) in _TOOL_GROUPS.items():
+            row_i, col_i = placements[group]
+            is_split = group in _SPLIT_GROUPS
+            if is_split:
+                pair = QWidget(toolbar)
+                pair_layout = QHBoxLayout(pair)
+                pair_layout.setContentsMargins(0, 0, 0, 0)
+                pair_layout.setSpacing(0)
+                parent_w = pair
+            else:
+                pair = None
+                parent_w = toolbar
+
+            button = self.tool_buttons[group] = QToolButton(parent_w)
+            button.setObjectName(f'lutify{label.replace(" ", "")}Tool')
             button.setAccessibleName(label)
             button.setCheckable(True)
-            button.setFixedSize(34, 30)
-            button.setIconSize(QSize(18, 18))
+            button.setFixedSize(28, 28)
+            button.setIconSize(QSize(16, 16))
             button.setCursor(Qt.CursorShape.PointingHandCursor)
-            button.setProperty('splitTool', True)
+            if is_split:
+                button.setProperty('splitTool', True)
             menu = QMenu(button)
             button.setMenu(menu)
             button.setPopupMode(QToolButton.ToolButtonPopupMode.DelayedPopup)
@@ -354,29 +584,39 @@ class MeasurementOverlay(QObject):
                                    self._activate(self.selected_tools[name] if checked else None))
             for mode, title in tools.items():
                 action = self.tool_actions[mode] = menu.addAction(title)
-                action.setCheckable(True)
+                action.setCheckable(mode not in ('wand_settings', 'count_category', 'rect_fixed', 'circle_fixed'))
                 action.triggered.connect(lambda _checked=False, name=group, tool=mode: self._choose_tool(name, tool))
-            arrow = QToolButton(pair)
-            arrow.setArrowType(Qt.ArrowType.DownArrow)
-            arrow.setAccessibleName(f'{label} options')
-            arrow.setToolTip(f'Show {label} tools')
-            arrow.setCursor(Qt.CursorShape.PointingHandCursor)
-            arrow.setFixedSize(17, 30)
-            arrow.setProperty('splitTool', True)
-            arrow.setMenu(menu)
-            arrow.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-            pair_layout.addWidget(button)
-            pair_layout.addWidget(arrow)
-            self._split_buttons.append((pair, arrow))
-            toolbar.layout().insertWidget(toolbar.layout().count() - 1, pair)
+
+            if is_split:
+                arrow = QToolButton(pair)
+                arrow.setArrowType(Qt.ArrowType.DownArrow)
+                arrow.setAccessibleName(f'{label} options')
+                arrow.setToolTip(f'Show {label} tools')
+                arrow.setCursor(Qt.CursorShape.PointingHandCursor)
+                arrow.setFixedSize(14, 28)
+                arrow.setProperty('splitTool', True)
+                arrow.setMenu(menu)
+                arrow.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+                pair_layout.addWidget(button)
+                pair_layout.addWidget(arrow)
+                self._split_buttons.append((pair, arrow))
+                grid.addWidget(pair, row_i, col_i)
+                self._toolbar_widgets.append(pair)
+            else:
+                grid.addWidget(button, row_i, col_i)
+                self._toolbar_widgets.append(button)
+
         self.options = QToolButton(toolbar)
         self.options.setObjectName('lutifyMeasurementSettings')
         self.options.setText('⚙')
-        self.options.setFixedSize(34, 30)
+        self.options.setFixedSize(28, 28)
         self.options.setToolTip('Measurement Settings')
         self.options.setAccessibleName('Measurement Settings')
         self.options.setCursor(Qt.CursorShape.PointingHandCursor)
-        toolbar.layout().insertWidget(toolbar.layout().count() - 1, self.options)
+        grid.addWidget(self.options, 0, 7)
+        self._toolbar_widgets.append(self.options)
+        grid.setColumnStretch(8, 1)
+
         self.menu = QMenu(self.options)
         self.menu.destroyed.connect(self._stop_updates)
         self.options.setMenu(self.menu)
@@ -414,18 +654,26 @@ class MeasurementOverlay(QObject):
         self.canvas.native.installEventFilter(self)
         self._draw()
 
+    def set_roi_overlays(self, overlays: list[tuple[list[np.ndarray], str, str, bool]]):
+        """Update ROI Manager contours rendered on the canvas.
+
+        overlays: list of (contours_yx_list, label, hex_color, is_selected).
+        """
+        self._roi_overlays = list(overlays)
+        self.schedule()
+
     def _sync_tool_icons(self, event=None):
         theme = get_theme(self.viewer.theme)
-        self.select_button.setIcon(tool_icon('select', theme.icon.as_hex(), 18))
+        self.select_button.setIcon(tool_icon('select', theme.icon.as_hex(), 16))
         for name, (_, icon, _) in _TOOL_GROUPS.items():
-            self.tool_buttons[name].setIcon(tool_icon(icon, theme.icon.as_hex(), 18))
+            self.tool_buttons[name].setIcon(tool_icon(icon, theme.icon.as_hex(), 16))
         style = f'''
-            QToolButton {{ border: 1px solid transparent; border-radius: 4px; padding: 2px 5px 2px 2px; }}
+            QToolButton {{ border: 1px solid transparent; border-radius: 4px; padding: 1px 2px; }}
             QToolButton:enabled:hover {{ background: {theme.highlight.as_hex()}; }}
             QToolButton:checked, QToolButton:enabled:pressed {{ background: {theme.current.as_hex()}; }}
             QToolButton::menu-indicator {{
                 subcontrol-origin: border; subcontrol-position: bottom right;
-                width: 7px; height: 5px; right: 3px; bottom: 3px;
+                width: 6px; height: 4px; right: 2px; bottom: 2px;
             }}
             QToolButton[splitTool="true"]::menu-indicator {{ image: none; width: 0; }}
         '''
@@ -433,9 +681,98 @@ class MeasurementOverlay(QObject):
                        *(arrow for _, arrow in self._split_buttons)):
             button.setStyleSheet(style)
 
+    def _choose_select_mode(self, mode):
+        self.select_mode = mode
+        for m, act in self.select_actions.items():
+            act.setChecked(m == mode)
+        self.select_button.setChecked(True)
+
     def _choose_tool(self, group, mode):
+        if mode == 'wand_settings':
+            self._configure_wand()
+            return
+        if mode == 'rect_fixed':
+            if not self._configure_fixed_rect():
+                return
+        elif mode == 'circle_fixed':
+            if not self._configure_fixed_circle():
+                return
+        elif mode == 'count_category':
+            cat, ok = QInputDialog.getText(self.canvas.native.window(), 'Counter Category', 'Category name:', text=self.counter_category)
+            if not ok or not cat.strip():
+                return
+            self.counter_category = cat.strip()
         self.selected_tools[group] = mode
         self._activate(mode)
+
+    def _configure_wand(self):
+        dlg = QDialog(self.canvas.native.window())
+        dlg.setWindowTitle('Magic Wand Settings')
+        form = QFormLayout(dlg)
+        tol = QDoubleSpinBox(dlg)
+        tol.setRange(0.0, 100000.0)
+        tol.setDecimals(2)
+        tol.setValue(self.wand_tolerance)
+        conn = QComboBox(dlg)
+        conn.addItem('4-connected (orthogonal)', 1)
+        conn.addItem('8-connected (diagonal)', 2)
+        conn.setCurrentIndex(0 if self.wand_connectivity == 1 else 1)
+        form.addRow('Intensity Tolerance', tol)
+        form.addRow('Connectivity', conn)
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        form.addRow(btns)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.wand_tolerance = tol.value()
+            self.wand_connectivity = int(conn.currentData())
+
+    def _configure_fixed_rect(self) -> bool:
+        dlg = QDialog(self.canvas.native.window())
+        dlg.setWindowTitle('Fixed-Size Rectangle')
+        form = QFormLayout(dlg)
+        w = QDoubleSpinBox(dlg)
+        h = QDoubleSpinBox(dlg)
+        for s, v in ((w, self.fixed_rect_size[0]), (h, self.fixed_rect_size[1])):
+            s.setRange(0.1, 10000.0)
+            s.setDecimals(2)
+            s.setValue(v)
+        unit = QComboBox(dlg)
+        unit.addItems(('px', 'µm'))
+        unit.setCurrentText(self.fixed_rect_size[2])
+        form.addRow('Width', w)
+        form.addRow('Height', h)
+        form.addRow('Units', unit)
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        form.addRow(btns)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.fixed_rect_size = (w.value(), h.value(), unit.currentText())
+            return True
+        return False
+
+    def _configure_fixed_circle(self) -> bool:
+        dlg = QDialog(self.canvas.native.window())
+        dlg.setWindowTitle('Fixed-Radius Circle')
+        form = QFormLayout(dlg)
+        r = QDoubleSpinBox(dlg)
+        r.setRange(0.1, 10000.0)
+        r.setDecimals(2)
+        r.setValue(self.fixed_circle_radius[0])
+        unit = QComboBox(dlg)
+        unit.addItems(('px', 'µm'))
+        unit.setCurrentText(self.fixed_circle_radius[1])
+        form.addRow('Radius', r)
+        form.addRow('Units', unit)
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        form.addRow(btns)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.fixed_circle_radius = (r.value(), unit.currentText())
+            return True
+        return False
 
     def _set_units(self, mode):
         self.settings.ruler_units = mode
@@ -461,9 +798,11 @@ class MeasurementOverlay(QObject):
             button = self.tool_buttons[group]
             button.setEnabled(bool(self.tiles))
             button.setChecked(self.active_tool in tools)
-            button.setToolTip(f'{label}: {tools[self.selected_tools[group]]}\nHold to choose a tool. Esc cancels a drawing or exits the tool.')
+            current_sub = self.selected_tools[group]
+            button.setToolTip(f'{label}: {tools[current_sub]}\nHold to choose a tool. Esc cancels or exits.')
             for mode in tools:
-                self.tool_actions[mode].setChecked(mode == self.selected_tools[group])
+                if self.tool_actions[mode].isCheckable():
+                    self.tool_actions[mode].setChecked(mode == current_sub)
         self.clear_action.setEnabled(self.scene is not None and bool(self.traces.get(self.scene)))
         self.undo_action.setEnabled(self.scene is not None and bool(self._history.get(self.scene)))
         self.bar_action.setChecked(self.settings.show_scale_bars)
@@ -478,6 +817,7 @@ class MeasurementOverlay(QObject):
             self._endpoint_edit = None
         if scene is not self.scene:
             self.selected_trace = None
+            self._selected_traces.clear()
         self.scene = scene
         self._displayed = displayed
         world_units = self.viewer.layers.extent.units if tiles else None
@@ -559,6 +899,13 @@ class MeasurementOverlay(QObject):
         self._cancel_pending()
         self._gesture = None
         self._endpoint_edit = None
+        if mode in _BRUSH_TOOLS:
+            # Delegate brush / eraser / fill directly to napari's Labels layer mode
+            self.active_tool = None
+            self._sync_menu()
+            mode_map = {'brush_paint': 'paint', 'brush_erase': 'erase', 'brush_fill': 'fill'}
+            self.brush_tool_requested.emit(mode_map[mode])
+            return
         self.active_tool = mode
         if mode is not None and self.cursor is None:
             self.cursor = self.canvas.native.cursor()
@@ -577,6 +924,7 @@ class MeasurementOverlay(QObject):
             self.canvas.native.setFocus()
         else:
             self.selected_trace = None
+            self._selected_traces.clear()
             self._endpoint_edit = None
         self.schedule()
 
@@ -596,13 +944,17 @@ class MeasurementOverlay(QObject):
             self._gesture = None
             self._endpoint_edit = None
             self.schedule()
+        if kind == QEvent.Type.MouseMove and self.tiles:
+            pos = self._mouse_position(event)
+            hit = self._image_position(pos)
+            if hit is not None:
+                key, measured, data_pt = hit
+                self.cursor_hovered.emit(key, data_pt, measured.reference.to_world(data_pt))
         if (kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick)
                 and len(self.tiles) > 1 and not self._pan_key and self.active_tool is None
                 and event.button() == Qt.MouseButton.LeftButton):
             active = self.viewer.layers.selection.active
             if isinstance(active, Shapes) and active.mode.startswith('add_'):
-                # A channel preview has a display-only offset. Sending its
-                # coordinates to napari would draw outside the source image.
                 hit = self._image_position(self._mouse_position(event))
                 if hit is not None and hit[0] is not None:
                     self.viewer.status = 'Draw on the merged image or switch to a single channel.'
@@ -616,11 +968,19 @@ class MeasurementOverlay(QObject):
                 _, measured, point = hit
                 self.tile_requested.emit(hit[0], measured.reference.to_world(point))
                 return True
+        if kind == QEvent.Type.MouseButtonDblClick and self.active_tool in _POLYLINE_TOOLS and self.pending is not None:
+            if len(self.pending.points) >= 2:
+                self._finish_polyline(self.tiles[self.pending.tile_key])
+                return True
         if self._pan_key or (self.active_tool is None and not self.selection_enabled):
             return False
         if kind == QEvent.Type.MouseMove:
             return self._pointer_move(event)
         if kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease, QEvent.Type.MouseButtonDblClick):
+            if event.button() == Qt.MouseButton.RightButton and self.active_tool in _POLYLINE_TOOLS and self.pending is not None:
+                if kind == QEvent.Type.MouseButtonPress and len(self.pending.points) >= 2:
+                    self._finish_polyline(self.tiles[self.pending.tile_key])
+                    return True
             if event.button() == Qt.MouseButton.LeftButton:
                 position = self._mouse_position(event)
                 if kind == QEvent.Type.MouseButtonRelease:
@@ -633,6 +993,10 @@ class MeasurementOverlay(QObject):
         key = event.key()
         if key == Qt.Key.Key_Space and not event.isAutoRepeat():
             self._pan_key = pressed and event.modifiers() == Qt.KeyboardModifier.NoModifier
+        elif key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and pressed and self.active_tool in _POLYLINE_TOOLS and self.pending is not None:
+            if len(self.pending.points) >= 2:
+                self._finish_polyline(self.tiles[self.pending.tile_key])
+                return True
         elif key == Qt.Key.Key_Delete:
             if pressed and not event.isAutoRepeat():
                 self._owns_delete_key = (event.modifiers() == Qt.KeyboardModifier.NoModifier
@@ -655,11 +1019,12 @@ class MeasurementOverlay(QObject):
                 return True
             if self.selected_trace is not None:
                 self.selected_trace = None
+                self._selected_traces.clear()
                 self.schedule()
         return False
 
     def _pointer_press(self, position, modifiers):
-        if modifiers != Qt.KeyboardModifier.NoModifier:
+        if modifiers not in (Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.ShiftModifier):
             self._gesture = None
             return False
         endpoint = self._line_endpoint_at(position)
@@ -669,13 +1034,16 @@ class MeasurementOverlay(QObject):
         trace = self._hit_trace(position) if self.selection_enabled else None
         drawing = trace is None and self.active_tool is not None and self._image_position(position) is not None
         draw_lasso = drawing and self.active_tool in _LASSO_TOOLS
+        draw_box = drawing and self.active_tool in _DRAG_BOX_TOOLS
+        box_select = (trace is None and self.active_tool is None
+                      and self.selection_enabled and self.select_mode == 'select_box')
         native_layer = self.viewer.layers.selection.active
         native_editing = getattr(native_layer, 'mode', 'pan_zoom') != 'pan_zoom'
-        # Native edit modes act on press. Capture the paired events when this
-        # gesture targets a measurement so it cannot edit an annotation too.
-        captured = draw_lasso or native_editing and (drawing or trace is not None)
-        self._gesture = _PointerGesture(position, trace, draw_lasso, captured)
-        if draw_lasso:
+        captured = draw_lasso or draw_box or box_select or native_editing and (drawing or trace is not None)
+        self._gesture = _PointerGesture(position, trace, draw_lasso, captured, draw_box=draw_box)
+        if box_select:
+            self._select_box_screen = (position.copy(), position.copy())
+        if draw_lasso or draw_box:
             self._place_point(position)
         return captured
 
@@ -687,7 +1055,11 @@ class MeasurementOverlay(QObject):
         gesture = self._gesture
         if gesture is not None and np.linalg.norm(position - gesture.start) >= QApplication.startDragDistance():
             gesture.dragged = True
-        tracking = gesture.draw_lasso if gesture is not None else event.buttons() == Qt.MouseButton.NoButton
+        if self._select_box_screen is not None:
+            self._select_box_screen = (self._select_box_screen[0], position.copy())
+            self.schedule()
+            return True
+        tracking = (gesture.draw_lasso or gesture.draw_box) if gesture is not None else event.buttons() == Qt.MouseButton.NoButton
         if self.pending is not None and tracking:
             self._track_cursor(position)
         elif self.preview is not None:
@@ -711,25 +1083,58 @@ class MeasurementOverlay(QObject):
             return True
         gesture, self._gesture = self._gesture, None
         if gesture is None:
+            self._select_box_screen = None
             return False
+        if self._select_box_screen is not None:
+            p0, p1 = self._select_box_screen[0], position
+            self._select_box_screen = None
+            if np.linalg.norm(p1 - p0) >= QApplication.startDragDistance():
+                x0, x1 = sorted((p0[0], p1[0]))
+                y0, y1 = sorted((p0[1], p1[1]))
+                transform = self._transform()
+                picked_set = set()
+                for tr in self.traces.get(self.scene, ()):
+                    m = self._trace_tile(tr)
+                    if m is None:
+                        continue
+                    pts_s = self._project(transform, m.reference.to_world(tr.points) + m.tile.offset)
+                    if np.any((pts_s[:, 0] >= x0) & (pts_s[:, 0] <= x1) & (pts_s[:, 1] >= y0) & (pts_s[:, 1] <= y1)):
+                        picked_set.add(tr)
+                self._selected_traces = picked_set
+                self.selected_trace = next(iter(picked_set), None)
+                self.schedule()
+                return True
         dragged = gesture.dragged or np.linalg.norm(position - gesture.start) >= QApplication.startDragDistance()
+        if gesture.draw_box and self.pending is not None:
+            self._finish_box_shape(position)
+            return gesture.captured
         if gesture.draw_lasso and self._lasso_dragging and self.pending is not None:
             if len(self.pending.points) >= 3:
                 self._finish_lasso(position)
             self._lasso_dragging = False
         if not dragged:
             if self.selection_enabled:
-                self.selected_trace = gesture.trace if self._trace_tile(gesture.trace) is not None else None
+                picked = gesture.trace if self._trace_tile(gesture.trace) is not None else None
+                if self.select_mode == 'select_multi' and picked is not None:
+                    if picked in self._selected_traces:
+                        self._selected_traces.discard(picked)
+                    else:
+                        self._selected_traces.add(picked)
+                    self.selected_trace = picked
+                else:
+                    self.selected_trace = picked
+                    self._selected_traces = {picked} if picked is not None else set()
                 self.schedule()
-            if gesture.trace is None and self.active_tool in _TOOL_GROUPS['line'][2]:
+            if gesture.trace is None and self.active_tool in (
+                _LINE_TWO_POINT_TOOLS | _POLYLINE_TOOLS | _SINGLE_CLICK_TOOLS | {'angle'}
+            ):
                 self._place_point(position)
-        # Let napari see the complete gesture for native canvas interactions.
         return gesture.captured
 
     def _line_endpoint_at(self, position):
         trace = self.selected_trace
         measured = self._trace_tile(trace)
-        if not self.selection_enabled or measured is None or trace.mode in _LASSO_TOOLS:
+        if not self.selection_enabled or measured is None or trace.mode not in _LINE_TWO_POINT_TOOLS:
             return None
         world = measured.reference.to_world(trace.points) + measured.tile.offset
         distances = np.linalg.norm(self._project(self._transform(), world) - position, axis=1)
@@ -774,51 +1179,185 @@ class MeasurementOverlay(QObject):
             self.pending.tile_key, self.pending.calibration_layer, self.pending.axes
         ) == (key, measured.reference.layer, measured.reference.axes)
 
+    def _make_trace(self, key, measured, points, mode):
+        reference = measured.reference
+        sample_context = self._sample_context(measured)
+        dims = self.viewer.dims
+        layers = tuple(c.layer for c in measured.calibrations)
+        channels = tuple(label for layer in layers for label in (
+            [f'{layer.name} · {c}' for c in 'RGB'] if layer.rgb else [layer.name]))
+        source = max(layers, key=lambda layer: layer.ndim)
+        offset = dims.ndim - source.ndim
+        units = tuple(map(str, dims.units[offset:])) if dims.units is not None else (None,) * source.ndim
+        return _Trace(
+            key, reference.layer, reference.axes, np.asarray(points, dtype=float),
+            mode, self._slice_step(measured), sample_context=sample_context,
+            source_names=tuple(layer.name for layer in layers),
+            channel_names=channels,
+            revisions=tuple((layer, _revision(layer)) for layer in layers),
+            frame=tuple(dims.current_step[offset:]), frame_axes=tuple(source.axis_labels),
+            frame_units=units, order=tuple(a - offset for a in dims.order if a >= offset),
+            margins=(tuple(dims.margin_left[offset:]), tuple(dims.margin_right[offset:])),
+        )
+
     def _place_point(self, screen):
         hit = self._image_position(screen)
         if hit is None:
             return
         key, measured, point = hit
+        mode = self.active_tool
+
+        # Single-click tools (Magic Wand, Fixed Shapes, Counter, Text, Eyedropper)
+        if mode in _SINGLE_CLICK_TOOLS:
+            self._handle_single_click_tool(key, measured, point, mode)
+            return
+
         if not self._same_trace(key, measured):
-            reference = measured.reference
             self._cancel_pending()
-            sample_context = self._sample_context(measured)
-            dims = self.viewer.dims
-            # napari right-aligns layer axes. Leading dimensions supplied only
-            # by an annotation must not become part of an image measurement.
-            layers = tuple(c.layer for c in measured.calibrations)
-            channels = tuple(label for layer in layers for label in (
-                [f'{layer.name} · {c}' for c in 'RGB'] if layer.rgb else [layer.name]))
-            source = max(layers, key=lambda layer: layer.ndim)
-            offset = dims.ndim - source.ndim
-            units = tuple(map(str, dims.units[offset:])) if dims.units is not None else (None,) * source.ndim
-            self.pending = _Trace(key, reference.layer, reference.axes, point[None, :],
-                                  self.active_tool, self._slice_step(measured), sample_context=sample_context,
-                                  source_names=tuple(layer.name for layer in layers),
-                                  channel_names=channels,
-                                  revisions=tuple((layer, _revision(layer)) for layer in layers),
-                                  frame=tuple(dims.current_step[offset:]), frame_axes=tuple(source.axis_labels),
-                                  frame_units=units, order=tuple(a - offset for a in dims.order if a >= offset),
-                                  margins=(tuple(dims.margin_left[offset:]), tuple(dims.margin_right[offset:])))
-            if self.active_tool in _LASSO_TOOLS:
+            self.pending = self._make_trace(key, measured, point[None, :], mode)
+            if mode in _LASSO_TOOLS:
                 self._lasso_dragging = True
                 self._lasso_vertex_screen = screen
             self.schedule()
-        elif self.active_tool in _LASSO_TOOLS:
+        elif mode in _LASSO_TOOLS:
             self._finish_lasso(screen)
+        elif mode in _POLYLINE_TOOLS:
+            if np.linalg.norm(point - self.pending.points[-1]) > 1e-8:
+                self.pending.points = np.vstack((self.pending.points, point))
+                self.schedule()
+        elif mode == 'angle':
+            if np.linalg.norm(point - self.pending.points[-1]) > 1e-8:
+                self.pending.points = np.vstack((self.pending.points, point))
+                if len(self.pending.points) >= 3:
+                    self._finish_trace(measured)
+                else:
+                    self.schedule()
         elif np.linalg.norm(point - self.pending.points[0]) > 1e-8:
             self.pending.points = np.vstack((self.pending.points, point))
             self._finish_trace(measured)
+
+    def _handle_single_click_tool(self, key, measured, point, mode):
+        ref = measured.reference
+        if mode in ('eye_pixel', 'eye_local_mean'):
+            self.eyedropper_sampled.emit(measured, point, mode)
+            return
+        if mode in ('wand_intensity', 'wand_connected'):
+            region, _origin = _region(ref, self.viewer.dims, np.array([[0, 0], ref.shape - 1]))
+            if region is None:
+                return
+            wand_mode = 'connected' if mode == 'wand_connected' else 'intensity'
+            mask, contour = magic_wand_segment(
+                region, (int(round(point[0])), int(round(point[1]))),
+                tolerance=self.wand_tolerance, mode=wand_mode,
+                connectivity=self.wand_connectivity,
+                simplify_epsilon=max(0.5, get_settings().experimental.rdp_epsilon),
+            )
+            if contour is None or not mask.any():
+                show_warning('Magic Wand did not find a valid contour at this point.')
+                return
+            trace = self._make_trace(key, measured, contour, mode)
+            trace.mask = mask
+            trace.pixel_area = float(mask.sum())
+            self.pending = trace
+            self._finish_trace(measured)
+            return
+        if mode == 'rect_fixed':
+            w, h, unit = self.fixed_rect_size
+            if unit == 'µm' and np.all(np.isfinite(ref.pixel_sizes) & (ref.pixel_sizes > 0)):
+                dy, dx = h / ref.pixel_sizes[0], w / ref.pixel_sizes[1]
+            else:
+                dy, dx = h, w
+            pts = _rect_polygon(point - np.array([dy / 2, dx / 2]), point + np.array([dy / 2, dx / 2]))
+            trace = self._make_trace(key, measured, pts, mode)
+            trace.pixel_area = _polygon_area(pts)
+            self.pending = trace
+            self._finish_trace(measured)
+            return
+        if mode == 'circle_fixed':
+            r, unit = self.fixed_circle_radius
+            if unit == 'µm' and np.all(np.isfinite(ref.pixel_sizes) & (ref.pixel_sizes > 0)):
+                ry, rx = r / ref.pixel_sizes[0], r / ref.pixel_sizes[1]
+            else:
+                ry = rx = r
+            pts = _ellipse_polygon(point - np.array([ry, rx]), point + np.array([ry, rx]))
+            trace = self._make_trace(key, measured, pts, mode)
+            trace.pixel_area = _polygon_area(pts)
+            self.pending = trace
+            self._finish_trace(measured)
+            return
+        if mode in ('count_manual', 'count_category'):
+            cat = 'Count' if mode == 'count_manual' else self.counter_category
+            n = self._counter_counts.get(cat, 0) + 1
+            self._counter_counts[cat] = n
+            cat_idx = list(self._counter_counts).index(cat)
+            trace = self._make_trace(key, measured, point[None, :], mode)
+            trace.label = f'{cat} #{n}' if mode == 'count_category' else str(n)
+            trace.color = _COUNTER_COLORS[cat_idx % len(_COUNTER_COLORS)]
+            trace.values = ((cat, float(n), 'count'),)
+            self._commit([*self.traces.get(self.scene, ()), trace])
+            self.schedule()
+            return
+        if mode in ('text_label', 'text_number'):
+            if mode == 'text_number':
+                self._callout_counter += 1
+                txt = str(self._callout_counter)
+            else:
+                txt, ok = QInputDialog.getText(self.canvas.native.window(), 'Text Annotation', 'Label text:')
+                if not ok or not txt.strip():
+                    return
+                txt = txt.strip()
+            trace = self._make_trace(key, measured, point[None, :], mode)
+            trace.label = txt
+            trace.color = '#facc15'
+            self._commit([*self.traces.get(self.scene, ()), trace])
+            self.schedule()
 
     def _track_cursor(self, screen):
         hit = self._image_position(screen)
         self.preview = None
         if hit is not None and self._same_trace(*hit[:2]):
             self.preview = hit[2]
-            if (self.active_tool in _LASSO_TOOLS and np.linalg.norm(screen - self._lasso_vertex_screen)
+            if (self.active_tool in _LASSO_TOOLS and self._lasso_vertex_screen is not None
+                    and np.linalg.norm(screen - self._lasso_vertex_screen)
                     > get_settings().experimental.lasso_vertex_distance):
                 self.pending.points = np.vstack((self.pending.points, self.preview))
                 self._lasso_vertex_screen = screen
+        self.schedule()
+
+    def _finish_box_shape(self, screen):
+        trace = self.pending
+        hit = self._image_position(screen)
+        p0 = trace.points[0]
+        p1 = hit[2] if (hit is not None and self._same_trace(*hit[:2])) else self.preview
+        if p1 is None or np.linalg.norm(p1 - p0) < 1.0:
+            self._cancel_pending()
+            self.schedule()
+            return
+        mode = trace.mode
+        if mode in ('crop_single', 'crop_batch'):
+            y0, y1 = sorted((float(p0[0]), float(p1[0])))
+            x0, x1 = sorted((float(p0[1]), float(p1[1])))
+            self._cancel_pending()
+            self.schedule()
+            self.crop_requested.emit((int(round(y0)), int(round(y1)), int(round(x0)), int(round(x1))), mode == 'crop_batch')
+            return
+        if mode in ('rect', 'square'):
+            pts = _rect_polygon(p0, p1, square=(mode == 'square'))
+        else:
+            pts = _ellipse_polygon(p0, p1, circle=(mode == 'circle'))
+        trace.points = pts
+        trace.pixel_area = _polygon_area(pts)
+        if trace.pixel_area <= 1e-8:
+            self._cancel_pending()
+            self.schedule()
+            return
+        self._finish_trace(self.tiles[trace.tile_key])
+
+    def _finish_polyline(self, measured):
+        trace = self.pending
+        self._cancel_pending()
+        if self._measure(trace, measured):
+            self._commit([*self.traces.get(self.scene, ()), trace])
         self.schedule()
 
     def _finish_lasso(self, screen):
@@ -845,8 +1384,30 @@ class MeasurementOverlay(QObject):
     def _finish_trace(self, measured):
         trace = self.pending
         self._cancel_pending()
+        if trace.mode == 'kymograph':
+            self.kymograph_requested.emit(measured, trace.points.copy())
+            self.schedule()
+            return
+        if trace.mode == 'text_arrow':
+            txt, ok = QInputDialog.getText(self.canvas.native.window(), 'Arrow Label', 'Text (optional):')
+            trace.label = txt.strip() if ok else ''
+            trace.color = '#facc15'
+            self._commit([*self.traces.get(self.scene, ()), trace])
+            self.schedule()
+            return
         if self._measure(trace, measured):
             self._commit([*self.traces.get(self.scene, ()), trace])
+            if trace.mode in _CLOSED_POLYGON_MODES:
+                gtype = ('rectangle' if trace.mode in ('rect', 'square', 'rect_fixed')
+                         else ('ellipse' if trace.mode in ('ellipse', 'circle', 'circle_fixed')
+                               else ('mask' if trace.mask is not None else 'polygon')))
+                self.roi_created.emit({
+                    'geometry_type': gtype,
+                    'points': trace.points.copy(),
+                    'mask': trace.mask.copy() if trace.mask is not None else None,
+                    'image_shape': tuple(int(v) for v in measured.reference.shape),
+                    'mode': trace.mode,
+                })
         self.schedule()
 
     def _measure(self, trace, measured):
@@ -858,6 +1419,20 @@ class MeasurementOverlay(QObject):
                 results = area_samples(measured.calibrations, self.viewer.dims, world)
                 trace.values = channel_means(results, trace.channel_names)
                 trace.label = mean_label(trace.values)
+            elif trace.mode in ('area_perimeter', 'area_intden', 'wand_intensity', 'wand_connected'):
+                results = area_samples(measured.calibrations, self.viewer.dims, world)
+                trace.physical_size = measured.physical_area(trace.pixel_area)
+                if trace.mode == 'area_intden':
+                    vals = []
+                    for cname, (_, arr, _) in zip(trace.channel_names, results, strict=True):
+                        fin = arr[np.isfinite(arr)]
+                        vals.append((cname, float(fin.sum(dtype=np.float64)) if fin.size else None, 'IntDen'))
+                    trace.values = tuple(vals)
+                    trace.label = '\n'.join(f'{n}: {v:.5g}' if v is not None else f'{n}: No valid pixels' for n, v, _ in vals)
+                else:
+                    trace.values = channel_means(results, trace.channel_names)
+                    val, unit = trace.size(self.uses_physical_units)
+                    trace.label = f'{val:.4g} {unit}\n' + mean_label(trace.values)
             elif trace.mode in ('profile', 'line_mean'):
                 fractions, results = line_profile(measured.calibrations, self.viewer.dims, world)
                 if trace.mode == 'line_mean':
@@ -870,6 +1445,13 @@ class MeasurementOverlay(QObject):
                     self._show_profile(trace)
             elif trace.mode == 'ruler':
                 trace.physical_size = measured.physical_length(world[1] - world[0])
+            elif trace.mode == 'polyline':
+                seg_lengths = [measured.physical_length(b - a) for a, b in zip(world[:-1], world[1:])]
+                trace.physical_size = sum(seg_lengths) if all(v is not None for v in seg_lengths) else None
+            elif trace.mode == 'angle':
+                ang = _angle_degrees(trace.points[0], trace.points[1], trace.points[2])
+                trace.values = (('Angle', ang, '°'),)
+                trace.label = f'{ang:.1f}°'
             else:
                 trace.physical_size = measured.physical_area(trace.pixel_area)
         except (IndexError, OSError, RuntimeError, TypeError, ValueError) as error:
@@ -894,18 +1476,23 @@ class MeasurementOverlay(QObject):
         if self.scene is not None and self.traces.get(self.scene):
             self._commit([])
         self.selected_trace = None
+        self._selected_traces.clear()
         self._cancel_pending()
         self.schedule()
 
     def _delete_selected(self):
-        trace = self.selected_trace
-        if not self.selection_enabled or self._trace_tile(trace) is None:
+        targets = set(self._selected_traces)
+        if self.selected_trace is not None:
+            targets.add(self.selected_trace)
+        targets = {t for t in targets if self._trace_tile(t) is not None}
+        if not self.selection_enabled or not targets:
             return False
         traces = self.traces.get(self.scene, ())
-        if trace not in traces:
+        if not any(t in traces for t in targets):
             return False
-        self._commit([entry for entry in traces if entry is not trace])
+        self._commit([entry for entry in traces if entry not in targets])
         self.selected_trace = None
+        self._selected_traces.clear()
         self.schedule()
         return True
 
@@ -935,6 +1522,7 @@ class MeasurementOverlay(QObject):
         if history:
             self.traces[self.scene] = list(history.pop())
             self.selected_trace = None
+            self._selected_traces.clear()
             self.results_changed.emit()
             self.schedule()
 
@@ -983,7 +1571,7 @@ class MeasurementOverlay(QObject):
         reference = measured.reference
         if reference.layer is not trace.calibration_layer or reference.axes != trace.axes:
             return None
-        if trace.mode != 'ruler' and trace.slice_step != self._slice_step(measured):
+        if trace.mode not in ('ruler', 'polyline', 'angle', 'count_manual', 'count_category', 'text_label', 'text_arrow', 'text_number') and trace.slice_step != self._slice_step(measured):
             return None
         if trace.mode in _INTENSITY_TOOLS and trace.sample_context != self._sample_context(measured):
             return None
@@ -1000,15 +1588,18 @@ class MeasurementOverlay(QObject):
                 continue
             world = measured.reference.to_world(trace.points) + measured.tile.offset
             path = self._project(transform, world)
-            if trace.mode in _LASSO_TOOLS:
-                path = np.vstack((path, path[0]))
-            starts, steps = path[:-1], np.diff(path, axis=0)
-            delta = position - starts
-            lengths_squared = np.einsum('ij,ij->i', steps, steps)
-            projection = np.divide(np.einsum('ij,ij->i', delta, steps), lengths_squared,
-                                   out=np.zeros_like(lengths_squared), where=lengths_squared > 0)
-            offsets = delta - np.clip(projection, 0, 1)[:, None] * steps
-            distance = np.min(np.linalg.norm(offsets, axis=1))
+            if len(path) == 1:
+                distance = float(np.linalg.norm(path[0] - position))
+            else:
+                if trace.mode in _CLOSED_POLYGON_MODES:
+                    path = np.vstack((path, path[0]))
+                starts, steps = path[:-1], np.diff(path, axis=0)
+                delta = position - starts
+                lengths_squared = np.einsum('ij,ij->i', steps, steps)
+                projection = np.divide(np.einsum('ij,ij->i', delta, steps), lengths_squared,
+                                       out=np.zeros_like(lengths_squared), where=lengths_squared > 0)
+                offsets = delta - np.clip(projection, 0, 1)[:, None] * steps
+                distance = float(np.min(np.linalg.norm(offsets, axis=1)))
             if distance < best_distance:
                 best, best_distance = trace, distance
         return best
@@ -1019,26 +1610,49 @@ class MeasurementOverlay(QObject):
             return None
         points = trace.points
         if pending and self.preview is not None:
-            points = np.vstack((points, self.preview))
+            if trace.mode in _DRAG_BOX_TOOLS:
+                p0, p1 = points[0], self.preview
+                if trace.mode in ('rect', 'square', 'crop_single', 'crop_batch'):
+                    points = _rect_polygon(p0, p1, square=(trace.mode == 'square'))
+                else:
+                    points = _ellipse_polygon(p0, p1, circle=(trace.mode == 'circle'))
+            else:
+                points = np.vstack((points, self.preview))
         world = measured.reference.to_world(points)
         screen = self._project(transform, world + measured.tile.offset)
         if len(screen) == 1:
             point = screen[0]
-            cross = np.asarray([point - (4, 0), point + (4, 0), point - (0, 4), point + (0, 4)])
-            return cross, '', point
-        if trace.mode in _LASSO_TOOLS:
-            path = screen if pending else np.vstack((screen, screen[0]))
+            cross = np.asarray([point - (5, 0), point + (5, 0), point - (0, 5), point + (0, 5)])
+            lbl = '' if pending else trace.label
+            return cross, lbl, point + (10, -10)
+        if trace.mode in _CLOSED_POLYGON_MODES or (pending and trace.mode in _DRAG_BOX_TOOLS):
+            path = screen if (pending and trace.mode in _LASSO_TOOLS) else np.vstack((screen, screen[0]))
             segments = np.stack((path[:-1], path[1:]), axis=1).reshape(-1, 2)
             label = '' if pending else trace.label
-            if not pending and trace.mode == 'area':
+            if not pending and trace.mode in ('area', 'rect', 'square', 'rect_fixed', 'ellipse', 'circle', 'circle_fixed'):
                 value, unit = trace.size(self.uses_physical_units)
                 label = f'{value:.4g} {unit}'
             return segments, label, screen.mean(axis=0)
-        start, end = screen
+        if trace.mode in ('polyline', 'angle'):
+            segments = np.stack((screen[:-1], screen[1:]), axis=1).reshape(-1, 2)
+            label = '' if pending else trace.label
+            if not pending and trace.mode == 'polyline':
+                distance, unit = trace.size(self.uses_physical_units)
+                label = _physical_label(distance) if unit == 'µm' else f'{distance:.4g} px'
+            pos = screen[1] + (14, -14) if trace.mode == 'angle' and len(screen) >= 2 else screen.mean(axis=0) + (0, -14)
+            return segments, label, pos
+        start, end = screen[0], screen[-1]
         direction = end - start
         length = np.linalg.norm(direction)
         if length == 0:
             return None
+        if trace.mode == 'text_arrow':
+            u = direction / length
+            perp = np.array([-u[1], u[0]])
+            head1 = end - u * 10 + perp * 5
+            head2 = end - u * 10 - perp * 5
+            segs = np.asarray([start, end, end, head1, end, head2])
+            return segs, ('' if pending else trace.label), start + (0, -12)
         direction /= length if direction[0] >= 0 else -length
         normal = np.array([direction[1], -direction[0]])
         label = '' if pending else trace.label
@@ -1049,23 +1663,60 @@ class MeasurementOverlay(QObject):
         return (self._segments(start, end, normal), label, (start + end) / 2 + normal * label_offset,
                 degrees(atan2(direction[1], direction[0])))
 
-    def _set_marks(self, marks, data, *, selected_index=None):
-        data = [mark for mark in data if mark is not None]
-        while len(marks) > len(data):
+    def _set_marks(self, marks, data, *, selected_indices=(), colors=None):
+        filtered = []
+        sel_set = set(selected_indices)
+        for i, mark in enumerate(data):
+            if mark is not None:
+                c = colors[i] if colors and i < len(colors) else None
+                filtered.append((mark, i in sel_set, c))
+        while len(marks) > len(filtered):
             marks.pop().node.parent = None
-        for index, mark in enumerate(data):
+        for index, (mark, is_sel, custom_color) in enumerate(filtered):
             if index == len(marks):
                 marks.append(_Mark(self.root, self.font_info))
-            marks[index].set_data(*mark, selected=index == selected_index)
+            marks[index].set_data(*mark, selected=is_sel, custom_color=custom_color)
+
+    def _draw_roi_overlays(self, transform):
+        if not self._roi_overlays or not self.tiles:
+            self._set_marks(self.roi_marks, ())
+            return
+        measured = self.tiles.get(None) or next(iter(self.tiles.values()))
+        mark_data = []
+        mark_colors = []
+        selected_indices = []
+        for contours, label, color, is_sel in self._roi_overlays:
+            all_segs = []
+            centers = []
+            for pts in contours:
+                if len(pts) < 2:
+                    continue
+                world = measured.reference.to_world(pts)
+                scr = self._project(transform, world + measured.tile.offset)
+                if len(scr) >= 3:
+                    closed = np.vstack((scr, scr[0]))
+                else:
+                    closed = scr
+                segs = np.stack((closed[:-1], closed[1:]), axis=1).reshape(-1, 2)
+                all_segs.append(segs)
+                centers.append(scr.mean(axis=0))
+            if all_segs:
+                if is_sel:
+                    selected_indices.append(len(mark_data))
+                mark_data.append((np.vstack(all_segs), label, np.mean(centers, axis=0)))
+                mark_colors.append(color)
+        self._set_marks(self.roi_marks, mark_data, selected_indices=selected_indices, colors=mark_colors)
 
     def _draw(self):
         self._sync_menu()
         transform = self._transform()
         bar_data = (self._scale_bar_data(transform, tile) for tile in self.tiles.values()) if self.settings.show_scale_bars else ()
-        self._set_marks(self.bars, bar_data)
+        self._set_marks(self.bars, list(bar_data))
+        self._draw_roi_overlays(transform)
         traces = self.traces.get(self.scene, ()) if self.scene is not None else ()
         marks = []
-        selected_index = None
+        colors = []
+        selected_indices = []
         for trace in traces:
             edit = self._endpoint_edit
             preview = replace(trace, points=edit.points) if edit is not None and edit.trace is trace else trace
@@ -1073,12 +1724,24 @@ class MeasurementOverlay(QObject):
             if mark is not None and preview is not trace:
                 mark = (mark[0], '', *mark[2:])
             if mark is not None:
-                if trace is self.selected_trace:
-                    selected_index = len(marks)
+                if trace is self.selected_trace or trace in self._selected_traces:
+                    selected_indices.append(len(marks))
                 marks.append(mark)
+                colors.append(trace.color)
         if self.pending is not None:
             marks.append(self._trace_data(transform, self.pending, pending=True))
-        self._set_marks(self.dimensions, marks, selected_index=selected_index)
+            colors.append(None)
+        if self._select_box_screen is not None:
+            p0, p1 = self._select_box_screen
+            box = np.array([
+                [p0[0], p0[1]], [p1[0], p0[1]],
+                [p1[0], p0[1]], [p1[0], p1[1]],
+                [p1[0], p1[1]], [p0[0], p1[1]],
+                [p0[0], p1[1]], [p0[0], p0[1]],
+            ], dtype=float)
+            marks.append((box, '', (p0 + p1) / 2.0))
+            colors.append(_SELECTION_COLOR)
+        self._set_marks(self.dimensions, marks, selected_indices=selected_indices, colors=colors)
         self._draw_handles(transform)
         self.canvas._scene_canvas.update()
 
@@ -1086,7 +1749,7 @@ class MeasurementOverlay(QObject):
         trace = self.selected_trace
         measured = self._trace_tile(trace)
         data = []
-        if self.selection_enabled and measured is not None and trace.mode not in _LASSO_TOOLS:
+        if self.selection_enabled and measured is not None and trace.mode in _LINE_TWO_POINT_TOOLS:
             points = self._endpoint_edit.points if self._endpoint_edit is not None else trace.points
             world = measured.reference.to_world(points) + measured.tile.offset
             square = np.array([[-4, -4], [4, -4], [4, -4], [4, 4], [4, 4], [-4, 4], [-4, 4], [-4, -4]])
@@ -1109,7 +1772,7 @@ class MeasurementOverlay(QObject):
         if self.profile_window is not None:
             self.profile_window.close()
         self.root.parent = None
-        for button in (self.select_button, self.options, *(pair for pair, _ in self._split_buttons)):
-            button.hide()
-            button.deleteLater()
+        for widget in self._toolbar_widgets:
+            widget.hide()
+            widget.deleteLater()
         self.deleteLater()

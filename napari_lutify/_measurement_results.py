@@ -14,8 +14,28 @@ from qtpy.QtWidgets import (
 
 
 MEASUREMENT_NAMES = {
-    'ruler': 'Length', 'line_mean': 'Line mean', 'profile': 'Intensity profile',
-    'area': 'Area', 'area_mean': 'Area mean',
+    'ruler': 'Length',
+    'line_mean': 'Line mean',
+    'profile': 'Intensity profile',
+    'polyline': 'Polyline length',
+    'area': 'Area',
+    'area_mean': 'Area mean',
+    'area_perimeter': 'Area & mean',
+    'area_intden': 'Integrated density',
+    'rect': 'Rectangle area',
+    'square': 'Square area',
+    'rect_fixed': 'Fixed rectangle',
+    'ellipse': 'Ellipse area',
+    'circle': 'Circle area',
+    'circle_fixed': 'Fixed circle',
+    'wand_intensity': 'Magic wand',
+    'wand_connected': 'Magic wand (connected)',
+    'angle': 'Angle',
+    'count_manual': 'Counter',
+    'count_category': 'Category counter',
+    'text_label': 'Text note',
+    'text_arrow': 'Arrow note',
+    'text_number': 'Number callout',
 }
 
 
@@ -60,7 +80,7 @@ class MeasurementRecord:
     @property
     def values(self):
         trace = self.trace
-        if trace.mode in ('ruler', 'area'):
+        if trace.mode in ('ruler', 'area', 'polyline', 'rect', 'square', 'rect_fixed', 'ellipse', 'circle', 'circle_fixed', 'angle'):
             value, unit = trace.size(self.physical_units)
             channel = 'All' if trace.tile_key is None else trace.source_names[0]
             return ((channel, value, unit),)
@@ -112,7 +132,7 @@ def write_results_csv(path, records):
                         writer.writerow((*base, 'Intensity profile', name, time, depth,
                                          value if np.isfinite(value) else '', 'a.u.', distance, unit, *fixed_context))
             for name, value, unit in record.values:
-                writer.writerow((*base, MEASUREMENT_NAMES[trace.mode], name, time, depth,
+                writer.writerow((*base, MEASUREMENT_NAMES.get(trace.mode, trace.mode), name, time, depth,
                                  '' if value is None else value, unit, '', '', *fixed_context))
             for frame, name, value in trace.time_series:
                 indices[record.time_axis] = int(frame)
@@ -227,7 +247,7 @@ class MeasurementResults(QWidget):
                 if record.stale:
                     summary = f'Source changed · {summary}'
                 text = (record.file.split('/')[-1].split('\\')[-1], record.channels,
-                        f'{time} / {depth}', MEASUREMENT_NAMES[record.trace.mode], summary)
+                        f'{time} / {depth}', MEASUREMENT_NAMES.get(record.trace.mode, record.trace.mode), summary)
                 for column, value in enumerate(text):
                     item = QTableWidgetItem(value)
                     item.setToolTip(record.file if column == 0 else value)
@@ -242,7 +262,11 @@ class MeasurementResults(QWidget):
 
     def _sync_buttons(self, *args):
         record = self._current()
-        area = record is not None and not record.stale and record.trace.mode in ('area', 'area_mean')
+        area = record is not None and not record.stale and record.trace.mode in (
+            'area', 'area_mean', 'area_perimeter', 'area_intden',
+            'rect', 'square', 'rect_fixed', 'ellipse', 'circle', 'circle_fixed',
+            'wand_intensity', 'wand_connected',
+        )
         profile = record is not None and record.trace.profile is not None
         self.time_button.setVisible(not self.busy and not profile)
         self.time_button.setEnabled(not self.busy and area and record.time_axis in record.trace.order[:-2])

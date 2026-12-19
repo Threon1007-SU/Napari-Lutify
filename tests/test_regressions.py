@@ -907,7 +907,7 @@ class BrowserTests(unittest.TestCase):
             QTest.mouseRelease(line, Qt.MouseButton.LeftButton)
             self.assertEqual(popup_seen, [True])
             self.assertEqual([action.text() for action in line.menu().actions()],
-                             ['Ruler', 'Line Mean Intensity', 'Intensity Profile'])
+                             ['Ruler', 'Line Mean Intensity', 'Intensity Profile', 'Polyline Length', 'Kymograph'])
 
             def trace_line(mode, reverse=False):
                 overlay.tool_actions[mode].trigger()
