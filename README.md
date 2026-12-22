@@ -1,87 +1,214 @@
+<div align="center">
+
 # Napari-Lutify
 
-Napari-Lutify is a fluorescence microscopy workstation plugin for napari designed for life science researchers. It unifies multichannel image browsing, real-time LUT histogram display, professional ROI and time-series analysis, non-destructive image processing, segmentation, colocalization, publication figure/video export, project auto-recovery, and batch workflows in one clean interface.
+**A Professional Fluorescence Microscopy Workstation Plugin for napari**
 
-## What's New in 0.3.0
+[English](README.md) | [简体中文](README_zh.md)
 
-### 1. Enhanced Image Display System
-- **Real Grayscale Histogram**: Every channel card plots the live pixel intensity distribution directly behind the gamma transfer curve, with **Linear / Log** toggle, **Current Frame / Entire Stack / Selected ROI** sampling scopes, **Percentile** auto-contrast presets, **Invert**, **Reset**, and **Saturation Warning** (distinguishing under-black in blue, display clipping in red, and true detector/sensor saturation such as 12-bit 4095 or 16-bit 65535 in magenta).
-- **Link Views (Multi-File Comparison)**: Ctrl-select multiple open files and click **Compare** to inspect them side-by-side with independent checkboxes for **Zoom**, **Pan**, **LUT**, **Time**, **Z**, **Channels**, **Crosshair**, and **Physical Scale Sync** (matching physical magnification across different objectives/pixel sizes).
-- **Magnifier & Pixel Inspector**: Floating live magnifier showing pixel and physical coordinates, per-channel raw values and local neighborhood mean/SD, region freezing, and **Pin Region for Figure** inset capture.
-- **Image Properties & Channel Mapping**: Right-click any file row → **Properties** to inspect auto-detected metadata (size, bit depth, significant bits, pixel size, Z step, time interval, frames, objective, exposure, laser power, acquisition date) with provenance source tracking, edit/override missing calibration, and manually correct misidentified channels (e.g., reassigning `488` misdetected as `405`).
+[![Python](https://img.shields.io/badge/python-%E2%89%A53.11-blue.svg)](https://www.python.org/)
+[![napari](https://img.shields.io/badge/napari-0.9.2-44a8b3.svg)](https://napari.org/)
+[![Qt](https://img.shields.io/badge/Qt-PySide6%20%7C%20PyQt5-41cd52.svg)](https://github.com/spyder-ide/qtpy)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-### 2. Professional Illustrator-Style Toolbar
-- Compact two-row icon toolbar with click-to-activate and long-press subtool menus:
-  - **Select** (Single, Multi, Box)
-  - **Line** (Ruler, Line Mean Intensity, Intensity Profile, Polyline Length, **Kymograph**)
-  - **Lasso** (Area, Area Mean Intensity, Perimeter & Mean, Integrated Density)
-  - **Rectangle** (Rectangle, Square, Fixed-Size Rectangle)
-  - **Ellipse** (Ellipse, Circle, Fixed-Radius Circle)
-  - **Brush** (Paint, Eraser, Flood Fill on Labels)
-  - **Magic Wand** (Similar-Intensity Flood & Connected Region → editable polygon contour & ROI)
-  - **Crop** (Single & Batch Crop across open files)
-  - **Angle** (3-point angle measurement)
-  - **Counter** (Manual & Multi-Category numbered counters)
-  - **Text** (Text label, Arrow annotation, Auto-numbered callouts)
-  - **Eyedropper** (Pixel & local 5×5 mean intensity sampler)
+*Unified multichannel image browsing, real-time LUT histograms, Overlay Studio & publication scale bars, reactive ROI analysis, time-series kinetics, non-destructive image processing, segmentation, colocalization, figure/video export, project recovery, and resumable batch workflows.*
 
-### 3. Complete ROI Manager & Set Measurements
-- Collapsible **ROI Manager** below the file list supporting rename, groups/categories, individual colors, visibility toggles, locking, copy/paste, cross-file copy, JSON save/load, and conversions between **Shapes**, **Labels**, and ROIs.
-- **Reactive Boolean & Morphological ROI Operations**: `Union`, `Intersection`, `Subtract` (e.g. \(ROI_{\text{NonCrystal}} = ROI_{\text{Cell}} \setminus ROI_{\text{Crystal}}\)), `XOR`, `Expand`, `Shrink`, `Ring` (physical µm annulus), and `Invert`. Derived ROIs automatically recompute when source contours change.
-- **Set Measurements**: Configurable ImageJ-style quantitative metrics covering Geometry (Area, Perimeter, Length), Intensity (Mean, Min, Max, Median), Statistics (SD, Variance, CV), Integrated Density, Morphology (Circularity, Solidity, Aspect Ratio), Dimensions (Feret, Major/Minor Axis), Position (Centroid, Center of Mass), and Multichannel Ratio / Pearson Correlation, with CSV and Excel (`.xlsx`) export.
+</div>
 
-### 4. Time Series Analysis, Peak Kinetics, Events & Kymograph
-- **Expandable Time Trace Panel**: Interactive fluorescence curve panel synced bidirectionally with napari's time slider (play sync cursor + click curve to jump frame), supporting real ND2/OME per-frame timestamps, **Overlay / Stacked** layout, interactive Shift-drag baseline \(F_0\) selection, and 7 normalization modes (`Raw`, `Background Corrected`, `F/F0`, `ΔF/F0`, `ΔF`, `Z-score`, `Channel Ratio`).
-- **Peak Analysis**: Automatic oscillation peak detection (`find_peaks` + Savitzky-Golay smoothing) with manual click-to-add/remove peak editing, reporting Peak Count, Amplitude, Frequency, Period, Rise Time (10–90%), Decay Time (90–10%), FWHM, AUC, Inter-Peak Interval, and cross-ROI **Phase Difference** and **Time Lag**.
-- **Experimental Event Markers**: Right-click the time axis to annotate perfusion/drug events (e.g., `Buffer Exchange`, `ATP`) with custom colors, durations, and notes.
-- **Kymograph**: Space-time analysis along lines/polylines with interactive tilted-line wave propagation velocity measurement.
+---
 
-### 5. Non-Destructive Image Processing (`Process` Menu)
-- Unified dialog (`Source`, spatial units `µm / px`, `Current Frame / Entire Stack / Selected ROI`, `Live Preview`, `Create New Layer`) preserving raw data by default and attaching full processing provenance (right-click child layer → **Processing History…** to inspect or re-run).
-- Algorithms: Rolling Ball & ROI Background Subtraction, Gaussian Blur, Median Filter, Unsharp Mask, Hot Pixel Removal, CLAHE, Intensity Projections (Max/Mean/Min/Median/SD/Sum), Transform (Rotate/Flip/Crop/Scale), Image Math & Channel Ratio, Time-Series Drift Correction, Multi-Channel Spatial Registration, Photobleaching Correction (Exponential/Ratio/Histogram), Flat-Field Correction, and Richardson–Lucy Deconvolution.
+## Overview
 
-### 6. Automatic Segmentation (3 Stages)
-- **Threshold & Watershed**: Manual, Otsu, Triangle, Li, Yen, Local Gaussian, and Local Sauvola with live red canvas overlay, min/max area filtering, hole filling, and watershed separation.
-- **Analyze Particles**: Multi-channel object quantification with live morphometric filtering and click-row-to-locate on the image canvas.
-- **Extensible Model Segmentation**: Optional lazy-loaded backends for **Cellpose** (pretrained & custom weights), **StarDist**, **SAM**, and **Custom PyTorch (`.pt`) / ONNX (`.onnx`)** models, plus `register_segmentation_backend()` for lab-specific models.
+**Napari-Lutify** transforms [napari](https://napari.org/) into an end-to-end fluorescence microscopy workstation designed for life science researchers. Built around native Nikon `.nd2` and OME-TIFF multichannel workflows, it keeps the main viewport clean and focused on your microscopy images while surfacing advanced quantitative analysis, publication styling, and batch automation on demand.
 
-### 7. Multi-Channel Colocalization
-- Pearson's \(r\), Spearman's \(\rho\), Manders' \(M_1/M_2\), Costes automatic threshold, 2D density cytofluorogram (Linear/Log), colocalization mask layer, ROI-restricted & time-course colocalization, and **bidirectional scatter-plot brushing ↔ image pixel highlighting**.
+```text
+┌──────────────────────────────────────────────────────────────────────┐
+│ File  Edit  View  Layers  Project  Process  Analyze  Export  Plugins │
+├──────────────────┬───────────────────────────────────────────────────┤
+│ Layer Controls   │  Merge              │  488                        │
+│  ⌄ 488           │                     │                             │
+│    Histogram     │    Fluorescence     │     Channel View            │
+│    Opacity/Gamma │    Montage Canvas   │                             │
+│    Colormap      │             10 µm   │             10 µm           │
+│                  │          ━━━━━━━━   │          ━━━━━━━━           │
+├──────────────────┼───────────────────────────────────────────────────┤
+│ Open Images…  ⚙  │  All   488   561   405   Compare  Magnifier  Fit  │
+│ 6×2 Tool Grid    ├───────────────────────────────────────────────────┤
+│ Files Hierarchy  │  T  ▶ ━━━━━━━━●━━━━━━━━━━━━  120 / 600            │
+│ ▸ ROI Manager    ├───────────────────────────────────────────────────┤
+│ ▸ Results        │  Expandable Analysis Panel (Time Trace / Peaks)   │
+│ ▸ History        │  Floating / Dockable Overlay Studio (Right)       │
+├──────────────────┴───────────────────────────────────────────────────┤
+│ X: 125.4 µm   Y: 81.2 µm   488: 1,240   561: 852         Zoom: 150%  │
+└──────────────────────────────────────────────────────────────────────┘
+```
 
-### 8. Publication Figure & Synced Video Export
-- **Figure Composer**: Custom channel ordering, Merge placement, rows/cols/spacing, black/white background, panel letters (`A, B, C`), calibrated scale bars, pinned magnifier insets, and vector ROI overlays. Exports **PNG**, **TIFF**, calibrated **OME-TIFF**, and **PDF / SVG** (full-res raster images + Illustrator-editable vector text, scale bars, and contours).
-- **Video Export**: Exports **MP4** and **GIF** with custom FPS, timestamps, playback speed multiplier, scale bars, multi-channel tiling, ROI overlays, and **synchronized live fluorescence curves with experimental event markers**.
+---
 
-### 9. Project Persistence (`.lutify`) & Crash Recovery
-- Lightweight `.lutify` project files referencing raw ND2/TIFF data (storing Labels/processed child arrays compressed in `.lutify.assets/`), preserving LUTs, channels, annotations, ROIs, events, history, pinned insets, and notes.
-- Includes periodic atomic auto-save, crash recovery, recent projects, unsaved indicator, rolling version history snapshots, missing-file relinking, and portable zip packing.
+## Key Features
 
-### 10. Operation History & Resumable Batch Workflows
-- Collapsible **History** panel with one-click **Save as Workflow…**, visual **Workflow Editor** (toggle/edit/reorder steps), and **Batch Runner** with progress, Pause/Resume, Cancel, error logging, checkpoint resume, per-file parameter logs, and combined CSV/XLSX output.
+### 1. Overlay Studio & Publication-Grade Scale Bar
+A unified canvas annotation engine shared across live browsing, multichannel tiling, figure export, and video export:
+- **Modular Scale Bar (`Bar`, `Value`, `Unit`)**: Independently style bar thickness, line cap (`Square` / `Round`), orientation (`Horizontal` / `Vertical`), end ticks, font family/size/weight, relative unit size (`50–120%` on a shared baseline), decimals, letter spacing, gap (accounting for glyph descenders such as `µ`), and optional background pill/outline/shadow.
+- **6 Structural Styles & 9 Built-in Presets**: `Minimal` (default), `Classic` (slender end ticks), `Publication` (`Bar Only`), `Compact` (inline label), `Scientific` (graduated `0 — 5 — 10 µm` ticks), and `High Contrast` (soft rounded dark backdrop), plus `Lutify Default`, `Presentation`, custom user presets, JSON import/export, **Save as Default**, and `Ctrl+Z` / `Ctrl+Y` undo/redo.
+- **Cross-Device Consistency (`Size Mode`)**: `Adaptive` (automatically scales typography, stroke, gap, and margins by visible tile width; auto-compacts or hides labels on tiny tiles while keeping hover tooltips), `Screen`, `Relative`, and `Publication (pt)`.
+- **Auto & Fixed Length**: Automatic 1-2-5 sequence targeting balanced visual proportions, or exact **Fixed Length** (`nm`, `µm`, `mm`, `cm`, `px`) strictly locked to real physical calibration.
+- **Smart Color System**: `White`, `Black`, `Auto Contrast` (local luminance sampling with hysteresis anti-flicker + `Lock Color`), `Channel Color`, and `Custom` — fully independent of Windows / napari Light or Dark UI themes.
+- **Multi-Panel Visibility & Free Positioning**: Choose `All Panels`, `Merge Only`, `Channel Panels Only`, `Selected Panels`, or `None`; position via the **9-grid locator** or unlock / `Alt + Drag` directly on the canvas with magnetic edge & center snap guides.
+- **Three Non-Intrusive Entry Points** (preserving the compact 6×2 toolbar):
+  1. **Double-click** any scale bar on the canvas → opens `Overlay Studio` focused on `Scale Bar`.
+  2. **Right-click** any scale bar → dedicated quick menu (`Style`, `Position`, `Color`, `Length`, toggles, `Save as Default`, `Reset`, `Hide`).
+  3. **Top-bar Gear (`⚙`)** → expanded `View & Measurement Settings` menu (also available via `View / Analyze → Overlay Studio…`).
+- **Complete Canvas Polish**:
+  - **Channel Labels**: Top-left labels in channel colors (`Merge` white, `488` green, `561` red, `405` blue), inside or outside the panel; **click** to enter solo channel view, **double-click** to set display aliases (e.g., `488 → GFP`) without modifying raw metadata.
+  - **All-Mode Panel Borders**: Pure `#000000` canvas with crisp 1 px 70%-opacity white square borders and configurable 8 px inter-panel spacing.
+  - **Hover Pixel Inspector**: Lightweight floating intensity card (`Alt`-hold temporary preview by default, or optional 400 ms dwell).
+  - **Additional Overlays**: Stylized ruler endpoints (`Ticks`, `Dots`, `Arrows`, `Engineering`) & ROI badges, **Time Stamp**, **Frame Counter**, **Crosshair**, **Physical/Pixel Grid**, and **Watermark**.
+  - **Immersive Viewing Mode (`Ctrl+Shift+F` / `F11`)**: Hides side docks, menu bar, and status bar while keeping canvas overlays visible; move the cursor to the bottom edge to float the channel bar and dimension sliders.
+
+### 2. Multichannel Display & File Management
+- **Real Grayscale Histogram**: Plots live intensity distributions behind the gamma curve with **Linear / Log** scale, **Current Frame / Entire Stack / Selected ROI** scopes, **Percentile** auto-contrast presets, **Invert**, **Reset**, and **Saturation Warning** (blue = below black point, red = display clipping, magenta = true detector saturation such as 12-bit `4095` or 16-bit `65535`).
+- **Link Views (Multi-File Comparison)**: `Ctrl`-select multiple open files and click **Compare** for synchronized side-by-side inspection with independent toggles for **Zoom**, **Pan**, **LUT**, **Time**, **Z**, **Channels**, **Crosshair**, and **Physical Scale Sync** across different objectives/pixel sizes.
+- **Magnifier & Pixel Inspector**: Live floating zoom window displaying pixel/physical coordinates, raw channel intensities, local mean/SD, region freezing, and **Pin Region for Figure** inset capture.
+- **Image Properties & Channel Mapping**: Right-click any file → **Properties** to inspect auto-extracted metadata (dimensions, bit depth, pixel size, Z step, time interval, frames, objective, exposure, laser power, acquisition date) with provenance tracking, manually fill missing calibration, or reassign misdetected channels (e.g., `488` read as `405`).
+- **Upgraded File Hierarchy & Lutify Design System**: 2 px left color stripes on child layers, subtle hierarchy connectors, native lock SVG indicators, unsaved status dots, hover tooltips with full path + live thumbnail preview, top loading progress bar, and unified Dark/Light/Follow System themes.
+
+### 3. Illustrator-Style 6×2 Responsive Toolbar
+Click any icon to activate; **long-press**, click the corner indicator, or press `↓` to expand subtools (automatically reflows between `6×2` and `4×3` on narrow docks):
+
+| Tool | Subtools |
+|---|---|
+| **Select** | Single Select, Multi Select, Box Select |
+| **Line** | Ruler (Length), Line Mean Intensity, Intensity Profile, Polyline Length, **Kymograph** |
+| **Lasso** | Area, Area Mean Intensity, Perimeter & Mean, Integrated Density |
+| **Rectangle** | Rectangle, Square, Fixed-Size Rectangle |
+| **Ellipse** | Ellipse, Circle, Fixed-Radius Circle |
+| **Brush** | Paint, Eraser, Flood Fill (on Labels) |
+| **Magic Wand** | Similar-Intensity Flood, Connected Region → editable contour & ROI |
+| **Crop** | Single Crop, Batch Crop (lazy Dask-aware slicing across open files) |
+| **Angle** | 3-Point Angle Measurement |
+| **Counter** | Manual Counter, Multi-Category Numbered Counter |
+| **Text** | Text Label, Arrow Annotation, Auto-Numbered Callout |
+| **Eyedropper** | Pixel Intensity, Local 5×5 Mean Intensity |
+
+### 4. ROI Manager & Quantitative Measurements
+- Collapsible **ROI Manager** supporting renaming, custom groups, independent colors, visibility toggles, locking, copy/paste, cross-file duplication, JSON import/export, and bidirectional conversion between **Shapes**, **Labels**, and **ROIs**.
+- **Reactive Boolean & Morphological Operations**: `Union`, `Intersection`, `Subtract` (e.g., $ROI_{\mathrm{NonCrystal}} = ROI_{\mathrm{Cell}} \setminus ROI_{\mathrm{Crystal}}$), `XOR`, `Expand`, `Shrink`, `Ring` (physical µm annulus), and `Invert`. Derived ROIs automatically update when parent contours are edited.
+- **Set Measurements**: Configurable ImageJ-style metrics spanning Geometry (`Area`, `Perimeter`, `Length`), Intensity (`Mean`, `Min`, `Max`, `Median`), Statistics (`SD`, `Variance`, `CV`), `Integrated Density`, Morphology (`Circularity`, `Solidity`, `Aspect Ratio`), Dimensions (`Feret Diameter`, `Major/Minor Axis`), Position (`Centroid`, `Center of Mass`), and Multichannel `Channel Ratio` / `Pearson Correlation`, exporting directly to **CSV** or **Excel (`.xlsx`)**.
+
+### 5. Time-Series Analysis, Peak Kinetics, Events & Kymograph
+- **Bidirectional Time Trace Panel**: Real-time fluorescence curves synchronized with napari's time slider (moving playback cursor + click any peak to jump to that frame), reading native ND2/OME per-frame acquisition timestamps, with **Overlay / Stacked** modes and interactive `Shift`-drag baseline $F_0$ selection.
+- **7 Normalization Modes**: `Raw`, `Background Corrected` ($F_{\mathrm{ROI}}(t) - F_{\mathrm{background}}(t)$), $F/F_0$, $\Delta F/F_0$, $\Delta F$, `Z-score`, and `Channel Ratio`.
+- **Peak Analysis**: Automatic oscillation peak detection (`find_peaks` + Savitzky-Golay smoothing) with manual click-to-add/remove peaks; computes Peak Count, Amplitude, Frequency, Period, Rise Time (10–90%), Decay Time (90–10%), FWHM, AUC, Inter-Peak Interval, and cross-ROI **Phase Difference** and **Time Lag**.
+- **Experimental Event Markers**: Right-click the time axis to mark perfusion or drug application events (e.g., `Buffer Exchange`, `ATP`) with custom colors, start/end intervals, and notes.
+- **Kymograph**: Space-time intensity mapping along lines or polylines with interactive tilted-line wave propagation velocity calculation.
+
+### 6. Non-Destructive Image Processing (`Process` Menu)
+Unified parameter dialog (`Source`, spatial units `µm / px`, `Current Frame / Entire Stack / Selected ROI`, `Live Preview`, `Create New Layer`) that **preserves raw channels by default** and attaches full provenance to every derived child layer (right-click → **Processing History…** to inspect or re-run):
+- **Background**: Rolling Ball Subtraction, ROI Background Subtraction
+- **Filters & Contrast**: Gaussian Blur, Median Filter, Unsharp Mask, Hot Pixel Removal, CLAHE
+- **Projection & Transform**: Max / Mean / Min / Median / SD / Sum Intensity Projection; Rotate, Flip, Scale, Lazy Crop
+- **Math & Correction**: Image Calculator & Channel Ratio, Time-Series Drift Correction, Multi-Channel Spatial Registration, Photobleaching Correction (Exponential / Ratio / Histogram), Flat-Field Correction, Richardson–Lucy Deconvolution
+
+### 7. Three-Stage Automatic Segmentation
+1. **Threshold & Watershed**: `Manual`, `Otsu`, `Triangle`, `Li`, `Yen`, `Local Gaussian`, and `Local Sauvola` with real-time red overlay mask, min/max area filters, hole filling, and watershed object separation.
+2. **Analyze Particles**: Automatic multi-channel object numbering and morphometric quantification with interactive filtering and click-row-to-locate on the canvas.
+3. **Extensible Model Segmentation**: Optional lazy-loaded backends for **Cellpose**, **StarDist**, **SAM**, and custom **PyTorch (`.pt`) / ONNX (`.onnx`)** models, plus a `register_segmentation_backend()` hook for custom laboratory models.
+
+### 8. Multi-Channel Colocalization (`Analyze` Menu)
+- Computes Pearson's $r$, Spearman's $\rho$, Manders' $M_1 / M_2$, and Costes automatic threshold.
+- Interactive 2D intensity scatter plot / cytofluorogram (Linear/Log) with **bidirectional brushing** (select points on the scatter plot to highlight pixels on the image, or select an ROI on the image to highlight points on the plot), plus colocalization mask export and time-course curves.
+
+### 9. Publication Figure & Synced Video Export (`Export` Menu)
+- **Figure Composer (`Match Viewer`)**: Custom channel order, Merge placement, grid rows/columns/spacing, black/white background, panel letters (`A, B, C`), pinned magnifier insets, vector ROIs, and full **Overlay Studio parity**. Exports **PNG**, **TIFF**, and **PDF / SVG** (full-resolution raster images paired with Adobe Illustrator-editable vector text, scale bars, and contours).
+- **Calibrated Raw OME-TIFF**: Streaming plane-by-plane export preserving multidimensional axes, calibration metadata, and untouched raw pixel intensities (zero burned-in overlays).
+- **Synced Video Export (`MP4` / `GIF`)**: Custom FPS, frame range/step, real timestamps, playback speed multiplier (`e.g. 5×`), multi-channel tiling, ROI overlays, **Overlay Studio styling**, and **synchronized live fluorescence curves with event markers**.
+
+### 10. Project Persistence (`.lutify`) & Crash Recovery (`Project` Menu)
+- Saves lightweight `.lutify` project manifests referencing original multi-GB `.nd2`/`.tif` files while deduplicating compressed Labels/derived child arrays into `.lutify.assets/`.
+- Preserves files, channel overrides, LUTs, views, annotations, ROIs, events, operation history, pinned insets, notes, and full **`overlay_config`**.
+- Includes periodic atomic auto-save, crash recovery dialog, recent projects, unsaved indicators, rolling version snapshots, missing-file relinking, and portable `.zip` archiving.
+
+### 11. Operation History & Resumable Batch Workflows
+- Collapsible **History** panel with one-click **Save as Workflow…**, visual **Workflow Editor** (toggle, edit, and reorder steps), and SQLite-checkpointed **Batch Runner** supporting progress tracking, Pause/Resume, Cancel, failure logs, per-file parameter provenance, and aggregated CSV/XLSX export.
+
+---
+
+## Quick Shortcuts & Interactions
+
+| Action | Trigger |
+|---|---|
+| Open Overlay Studio (Scale Bar) | **Double-click** scale bar on canvas, or `View → Overlay Studio…` |
+| Scale Bar Quick Menu | **Right-click** scale bar on canvas |
+| Reposition Scale Bar (with edge snap) | Unlock position (or hold **`Alt` + Drag** scale bar) |
+| Solo Channel / Rename Channel Alias | **Click** / **Double-click** top-left channel label |
+| Temporary Hover Pixel Info Card | Hold **`Alt`** while hovering over image |
+| Immersive Viewing Mode | **`Ctrl + Shift + F`** or **`F11`** |
+| Undo / Redo in Overlay Studio | **`Ctrl + Z`** / **`Ctrl + Y`** |
+| Reset Slider to Default | **Double-click** slider track/handle in Overlay Studio |
+| Expand Tool Submenu | **Long-press** toolbar button, click corner arrow, or press **`↓`** |
+
+---
 
 ## Installation
 
-Napari-Lutify supports Python 3.11 or later and napari 0.9.2.
+Napari-Lutify requires **Python 3.11+** and **napari 0.9.2** (compatible with both **PySide6** and **PyQt5**).
 
-```sh
+### Install from GitHub
+
+```bash
 python -m pip install "napari[pyside6]==0.9.2"
+python -m pip install git+https://github.com/Threon1007-SU/Napari-Lutify.git
+```
+
+### Install from Local Clone (Recommended for Development)
+
+```bash
+git clone https://github.com/Threon1007-SU/Napari-Lutify.git
+cd Napari-Lutify
 python -m pip install -e .
 ```
 
-Optional model/video extras:
+### Optional Extras (Video Encoding & Deep Learning Segmentation)
 
-```sh
-python -m pip install ".[video,cellpose]"
+```bash
+# MP4 video encoding (FFmpeg)
+python -m pip install ".[video]"
+
+# Model segmentation backends (install on demand)
+python -m pip install ".[cellpose]"
+python -m pip install ".[stardist]"
+python -m pip install ".[onnx]"
 ```
 
-## Development & Testing
+---
 
-```sh
-python -m pip install -e .
-python -m napari_lutify --demo
+## Quick Start
+
+1. **Launch from napari**: Start `napari` and open **`Plugins → napari-lutify`**.
+2. **Launch directly with files**:
+   ```bash
+   python -m napari_lutify path/to/Experiment_01.nd2 path/to/Experiment_02.ome.tif
+   ```
+3. **Try the built-in multichannel demo**:
+   ```bash
+   python -m napari_lutify --demo
+   ```
+
+---
+
+## Development & Verification
+
+```bash
+# Validate npe2 plugin manifest
+python -m npe2 validate napari_lutify
+
+# Run full test suite (64 tests: regressions, workstation, and Overlay Studio)
 python -m unittest discover -s tests -v
 ```
 
+---
+
 ## License
 
-Napari-Lutify is licensed under the [MIT License](LICENSE).
+Napari-Lutify is released under the [MIT License](LICENSE).
