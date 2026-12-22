@@ -1168,219 +1168,107 @@ class FigureExportDialog(QDialog):
 
 
 # ---------------------------------------------------------------------------
-# Section VIII.3: Video Export (MP4 / GIF with Synced Live Time Trace & Events)
+# Section VIII.3: Video Export (Pixel-Exact High-Speed MP4 / MKV / GIF Engine)
 # ---------------------------------------------------------------------------
+
+from ._video_export import (
+    CropRegion,
+    EncodingConfig,
+    ExportStats,
+    ResolutionSpec,
+    VideoExportSnapshot,
+    build_video_export_snapshot,
+    compute_frame_quality_metrics,
+    compute_video_layout,
+    crop_from_roi_bounds,
+    crop_from_viewer_camera,
+    decode_video_frames_ffmpeg,
+    estimate_output_size_mb,
+    render_single_preview_frame,
+    resolve_and_probe_encoder,
+    run_video_export_snapshot,
+)
+from ._video_export_dialog import (
+    BatchVideoExportDialog,
+    TestExportCompareDialog,
+    VideoExportDialog,
+)
+
 
 def render_video_frame(
     layers: list,
     frame_idx: int,
     *,
     z_index: int | None = None,
-    layout_mode: str = 'merge',     # 'merge' | 'tiled' | channel_name
+    layout_mode: str = 'merge',     # 'merge' | 'tiled' | 'channels_side_by_side' | 'channel_id:<id>' | channel_name
     show_timestamp: bool = True,
-    time_value: float = 0.0,
-    time_unit: str = 's',
+    time_value: float | None = None,
+    time_unit: str | None = None,
     speed_label: str = '',
     show_scale_bar: bool = True,
+    show_frame_counter: bool = False,
+    show_channel_labels: bool | None = None,
+    show_panel_borders: bool | None = None,
     rois: list | None = None,
     show_rois: bool = False,
     trace_snapshot: dict | None = None,
-    dpi: int = 110,
+    trace_mode: str = 'full',
+    trace_height: int = 0,
+    dpi: int = 110,                 # retained for API compatibility; layout is pixel-exact 1:1
     overlay_config: OverlayConfig | None = None,
     match_viewer: bool = True,
     total_frames: int | None = None,
+    crop: CropRegion | None = None,
+    resolution: ResolutionSpec | None = None,
+    encoding: EncodingConfig | None = None,
+    panel_spacing: int | None = None,
+    outer_margin: int = 0,
+    explicit_channel_id: int | None = None,
 ) -> np.ndarray:
-    """Render one composited RGB video frame (optionally with synced live trace & event markers)."""
-    use_overlay = overlay_config is not None and bool(match_viewer)
-    cfg = overlay_config.clone() if use_overlay else None
-    bg_color = cfg.panel_borders.canvas_bg if cfg is not None else '#000000'
-    border_col = cfg.panel_borders.color if cfg is not None else '#ffffff'
-    border_alpha = cfg.panel_borders.opacity if cfg is not None else 0.70
-    border_lw = (cfg.panel_borders.width if cfg.panel_borders.visible else 0.0) if cfg is not None else 0.0
-
-    has_trace = bool(trace_snapshot and trace_snapshot.get('series'))
-    if layout_mode == 'tiled' and len(layers) > 1:
-        specs = [(channel_presentation(l)[0], channel_presentation(l)[1]) for l in layers] + [('Merge', '#ffffff')]
-    elif layout_mode == 'merge':
-        specs = [('Merge', '#ffffff')]
-    else:
-        specs = [(layout_mode, '#ffffff')]
-
-    n_cols = len(specs)
-    sample = render_channels_rgb(layers, t_index=frame_idx, z_index=z_index)
-    img_h, img_w = sample.shape[:2]
-    aspect = img_w / max(1, img_h)
-    top_h = 3.2
-    fig_w = max(4.2, top_h * aspect * n_cols)
-    fig_h = top_h + (2.0 if has_trace else 0.0)
-    panel_logical_w = max(180.0, (fig_w / max(1, n_cols)) * 96.0)
-    fig = Figure(figsize=(fig_w, fig_h), dpi=dpi, facecolor=bg_color)
-    gs = fig.add_gridspec(2 if has_trace else 1, n_cols,
-                          height_ratios=[top_h, 2.0] if has_trace else [top_h],
-                          left=0.04, right=0.98, top=0.95, bottom=0.08 if has_trace else 0.03,
-                          wspace=0.05, hspace=0.18)
-
-    py_um, px_um = _layer_pixel_size_um(layers[0]) if layers else (None, None)
-    for col, (sname, scol) in enumerate(specs):
-        ax = fig.add_subplot(gs[0, col], facecolor=bg_color)
-        is_merge = sname == 'Merge'
-        rgb = render_channels_rgb(layers, t_index=frame_idx, z_index=z_index,
-                                  selected_channel_name='All' if is_merge else sname)
-        ax.imshow(rgb, interpolation='nearest')
-        ax.set_xticks([])
-        ax.set_yticks([])
-        for spine in ax.spines.values():
-            spine.set_visible(border_lw > 0)
-            spine.set_edgecolor(border_col)
-            spine.set_alpha(max(0.0, min(1.0, float(border_alpha))))
-            spine.set_linewidth(border_lw)
-        if show_rois and rois:
-            roi_lw = cfg.roi_appearance.line_width if cfg is not None else 1.1
-            for roi in rois:
-                if not roi.visible:
-                    continue
-                for pts in roi.display_contours():
-                    if len(pts) >= 3:
-                        xy = np.column_stack([pts[:, 1], pts[:, 0]])
-                        ax.add_patch(MplPolygon(xy, closed=True, fill=False, edgecolor=roi.color,
-                                                linewidth=roi_lw))
-        if len(specs) > 1:
-            if cfg is not None and cfg.channel_labels.visible:
-                draw_channel_label_matplotlib(
-                    ax, sname, scol, cfg.channel_labels,
-                    bg_color=bg_color, panel_logical_w=panel_logical_w,
-                )
-            elif col > 0 or not show_timestamp:
-                ax.text(0.03, 0.96, sname, transform=ax.transAxes, color=scol, fontsize=9.5,
-                        fontweight='bold', va='top', ha='left',
-                        bbox={'facecolor': '#000000', 'alpha': 0.55, 'edgecolor': 'none', 'pad': 2})
-        if col == 0 and show_timestamp:
-            if cfg is not None:
-                ts_base = format_timestamp_text(time_value, time_unit, cfg.timestamp.format_mode)
-                ts = f'{ts_base}  ({speed_label})' if speed_label else ts_base
-                ts_pos = cfg.timestamp.position
-                # Avoid colliding with top-left channel label when tiled
-                if len(specs) > 1 and cfg.channel_labels.visible and ts_pos == cfg.channel_labels.position:
-                    ts_pos = 'top_right'
-                draw_text_badge_matplotlib(
-                    ax, ts,
-                    position=ts_pos,
-                    font_family=cfg.timestamp.font_family,
-                    font_size_px=cfg.timestamp.font_size,
-                    font_weight=cfg.timestamp.font_weight,
-                    color=cfg.timestamp.color,
-                    opacity=cfg.timestamp.opacity,
-                    margin_x=cfg.timestamp.margin_x,
-                    margin_y=cfg.timestamp.margin_y,
-                    show_background=cfg.timestamp.bg_enabled,
-                    bg_opacity=cfg.timestamp.bg_opacity,
-                    outline=True,
-                    panel_logical_w=panel_logical_w,
-                )
-            else:
-                ts = f'{time_value:.2f} {time_unit}' if time_unit == 's' else f'Frame {int(time_value)}'
-                if speed_label:
-                    ts = f'{ts}  ({speed_label})'
-                ax.text(0.03, 0.96, ts, transform=ax.transAxes, color='#ffffff', fontsize=9.5,
-                        fontweight='bold', va='top', ha='left',
-                        bbox={'facecolor': '#000000', 'alpha': 0.55, 'edgecolor': 'none', 'pad': 2})
-        if col == 0 and cfg is not None and cfg.frame_counter.visible and total_frames:
-            fc = cfg.frame_counter
-            fc_str = f'Frame {int(frame_idx) + 1} / {int(total_frames)}'
-            draw_text_badge_matplotlib(
-                ax, fc_str,
-                position=fc.position,
-                font_family=fc.font_family,
-                font_size_px=fc.font_size,
-                font_weight=fc.font_weight,
-                color=fc.color,
-                opacity=fc.opacity,
-                margin_x=fc.margin_x,
-                margin_y=fc.margin_y,
-                show_background=fc.bg_enabled,
-                bg_opacity=fc.bg_opacity,
-                outline=True,
-                panel_logical_w=panel_logical_w,
-            )
-        if col == 0 and cfg is not None and cfg.watermark.visible and cfg.watermark.text:
-            wm = cfg.watermark
-            draw_text_badge_matplotlib(
-                ax, wm.text,
-                position=wm.position,
-                font_family=wm.font_family,
-                font_size_px=wm.font_size,
-                font_weight='Regular',
-                color=wm.color,
-                opacity=wm.opacity,
-                margin_x=wm.margin_x,
-                margin_y=wm.margin_y,
-                show_background=False,
-                bg_opacity=0.0,
-                outline=False,
-                panel_logical_w=panel_logical_w,
-            )
-        if show_scale_bar and px_um and px_um > 0:
-            if cfg is not None:
-                sb_style = cfg.clone().scale_bar
-                sb_style.visible = True
-                if tile_shows_scale_bar(
-                    sname,
-                    is_merge_tile=is_merge,
-                    is_selected_tile=(col == 0),
-                    has_multiple_tiles=(len(specs) > 1),
-                    style=sb_style,
-                ):
-                    draw_scale_bar_matplotlib(
-                        ax, img_w, img_h, px_um, sb_style,
-                        panel_logical_w=panel_logical_w,
-                        channel_color=scol,
-                        rgb=rgb,
-                        dpi=dpi,
-                    )
-            else:
-                draw_scale_bar_matplotlib(
-                    ax, img_w, img_h, px_um,
-                    ScaleBarStyle(style='minimal', font_size=12.0, bar_thickness=2.5),
-                    panel_logical_w=panel_logical_w,
-                    channel_color=scol,
-                    rgb=rgb,
-                    dpi=dpi,
-                )
-
-    if has_trace:
-        ax_t = fig.add_subplot(gs[1, :], facecolor='#101319')
-        times = np.asarray(trace_snapshot['times'], dtype=float)
-        frames = np.asarray(trace_snapshot['frames'], dtype=int)
-        for s in trace_snapshot['series']:
-            vals = s['smoothed'] if s.get('smoothed') is not None else s['raw']
-            ax_t.plot(times, vals, color=s['color'], linewidth=1.6, label=s['label'])
-        for ev in trace_snapshot.get('events', []):
-            ax_t.axvline(ev.start_time, color=ev.color, linestyle='--', linewidth=1.2)
-            if ev.end_time is not None:
-                ax_t.axvspan(ev.start_time, ev.end_time, color=ev.color, alpha=0.18)
-            ax_t.text(ev.start_time, 0.96, ev.name, color=ev.color, fontsize=8,
-                      transform=ax_t.get_xaxis_transform(), ha='center', va='top', fontweight='bold')
-        cur_pos = int(np.argmin(np.abs(frames - frame_idx))) if len(frames) else 0
-        if len(times):
-            ax_t.axvline(float(times[cur_pos]), color='#ef4444', linewidth=1.8)
-        ax_t.set_ylabel(trace_snapshot.get('ylabel', 'F'), color='#e5e7eb', fontsize=8.5)
-        ax_t.set_xlabel(trace_snapshot.get('time_unit', 'Frame'), color='#e5e7eb', fontsize=8.5)
-        ax_t.tick_params(colors='#cbd5e1', labelsize=8)
-        for sp in ax_t.spines.values():
-            sp.set_color('#475569')
-        if len(trace_snapshot['series']) <= 5:
-            ax_t.legend(loc='upper right', fontsize=7.5, facecolor='#111827', edgecolor='#374151', labelcolor='#f3f4f6')
-
-    canvas = FigureCanvasAgg(fig)
-    canvas.draw()
-    rgb_out = np.asarray(canvas.buffer_rgba())[:, :, :3].copy()
-    # Pad cleanly to multiples of 16 for H.264 MP4 codec compatibility without blurring resize
-    h, w, _ = rgb_out.shape
-    pad_h = (-h) % 16
-    pad_w = (-w) % 16
-    if pad_h or pad_w:
-        rgb_out = np.pad(rgb_out, ((0, pad_h), (0, pad_w), (0, 0)), mode='constant', constant_values=0)
-    return rgb_out
+    """Render one pixel-exact composited RGB video frame using the unified high-speed video engine."""
+    del dpi  # Video layout is driven strictly by output pixels (Original 1:1 default)
+    snap = build_video_export_snapshot(
+        layers,
+        start_frame=int(frame_idx),
+        end_frame=int(frame_idx),
+        step=1,
+        fps=10.0,
+        z_index=z_index,
+        layout_mode=layout_mode,
+        explicit_channel_id=explicit_channel_id,
+        crop=crop,
+        resolution=resolution,
+        encoding=encoding,
+        panel_spacing=panel_spacing,
+        outer_margin=outer_margin,
+        show_timestamp=show_timestamp,
+        show_speed=bool(speed_label),
+        show_frame_counter=show_frame_counter,
+        show_scale_bar=show_scale_bar,
+        show_channel_labels=show_channel_labels,
+        show_panel_borders=show_panel_borders,
+        rois=rois,
+        show_rois=show_rois,
+        trace_snapshot=trace_snapshot,
+        trace_mode=trace_mode,
+        trace_height=trace_height,
+        overlay_config=overlay_config,
+        match_viewer=match_viewer,
+    )
+    # Honor explicit legacy overrides when provided directly to render_video_frame
+    if time_value is not None or time_unit is not None or speed_label or total_frames is not None:
+        from dataclasses import replace
+        ts = snap.timestamps.copy()
+        if time_value is not None and 0 <= int(frame_idx) < len(ts):
+            ts[int(frame_idx)] = float(time_value)
+        snap = replace(
+            snap,
+            timestamps=ts,
+            time_unit=(time_unit if time_unit is not None else snap.time_unit),
+            speed_label=(speed_label if speed_label else snap.speed_label),
+            total_source_frames=(int(total_frames) if total_frames is not None else snap.total_source_frames),
+        )
+    return render_single_preview_frame(snap, int(frame_idx))
 
 
 def export_video_file(
@@ -1392,250 +1280,95 @@ def export_video_file(
     step: int = 1,
     fps: float = 10.0,
     z_index: int | None = None,
+    dims=None,
     layout_mode: str = 'merge',
+    explicit_channel_id: int | None = None,
+    crop: CropRegion | None = None,
+    resolution: ResolutionSpec | None = None,
+    encoding: EncodingConfig | None = None,
+    panel_spacing: int | None = None,
+    outer_margin: int = 0,
     show_timestamp: bool = True,
     show_speed: bool = True,
+    show_frame_counter: bool = False,
     show_scale_bar: bool = True,
+    show_channel_labels: bool | None = None,
+    show_panel_borders: bool | None = None,
     rois: list | None = None,
     show_rois: bool = False,
     trace_snapshot: dict | None = None,
+    trace_mode: str = 'full',
+    trace_height: int = 0,
     progress_cb=None,
-    queue_maxsize: int = 2,
+    queue_maxsize: int = 2,         # retained for API compatibility; pipeline bounds queues dynamically
     overlay_config: OverlayConfig | None = None,
     match_viewer: bool = True,
+    cancel_event: threading.Event | None = None,
+    return_stats: bool = False,
 ):
-    """Stream time-series video frames through a bounded queue to MP4 or GIF."""
-    import imageio
+    """Export time-series video through the pixel-exact bounded multi-stage pipeline (MP4 / MKV / GIF)."""
+    del queue_maxsize
+    out_path = Path(path)
+    ext = out_path.suffix.lower()
+    if encoding is None:
+        if ext == '.gif':
+            encoding = EncodingConfig.from_preset('gif')
+        elif ext == '.mkv':
+            encoding = EncodingConfig.from_preset('lossless_rgb')
+        else:
+            encoding = EncodingConfig.from_preset('high_quality')
 
-    path = Path(path)
-    t_ax = _axis_index(layers[0], ('t', 'time'))
-    data0 = layers[0].data[0] if layers[0].multiscale else layers[0].data
-    n_t = int(data0.shape[t_ax]) if t_ax is not None else 1
-    times, unit = get_frame_timestamps(layers[0], n_t)
-    speed_label = ''
-    if show_speed and unit == 's' and len(times) > 1:
-        dt = float(np.median(np.diff(times))) * max(1, int(step))
-        if dt > 0:
-            speed_label = f'{fps * dt:.2g}×'
-
-    frame_list = list(range(max(0, start_frame), min(n_t, end_frame + 1), max(1, int(step))))
-    if not frame_list:
-        return False
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(f'.{path.stem}.tmp{path.suffix}')
-    is_gif = path.suffix.lower() == '.gif'
-    writer_kwargs = (
-        {'mode': 'I', 'duration': 1.0 / max(0.5, float(fps)), 'loop': 0}
-        if is_gif
-        else {'fps': max(1.0, float(fps)), 'codec': 'libx264', 'macro_block_size': 16}
+    snap = build_video_export_snapshot(
+        layers,
+        start_frame=int(start_frame),
+        end_frame=int(end_frame),
+        step=int(step),
+        fps=float(fps),
+        z_index=z_index,
+        dims=dims,
+        layout_mode=layout_mode,
+        explicit_channel_id=explicit_channel_id,
+        crop=crop,
+        resolution=resolution,
+        encoding=encoding,
+        panel_spacing=panel_spacing,
+        outer_margin=outer_margin,
+        show_timestamp=show_timestamp,
+        show_speed=show_speed,
+        show_frame_counter=show_frame_counter,
+        show_scale_bar=show_scale_bar,
+        show_channel_labels=show_channel_labels,
+        show_panel_borders=show_panel_borders,
+        rois=rois,
+        show_rois=show_rois,
+        trace_snapshot=trace_snapshot,
+        trace_mode=trace_mode,
+        trace_height=trace_height,
+        overlay_config=overlay_config,
+        match_viewer=match_viewer,
     )
 
-    frame_q: queue.Queue = queue.Queue(maxsize=max(1, int(queue_maxsize)))
-    sentinel = object()
-    writer_error: list[BaseException] = []
-    stop_event = threading.Event()
-
-    def _encoder_thread():
+    wrapped_cb = None
+    if progress_cb is not None:
+        import inspect
         try:
-            with imageio.get_writer(str(tmp_path), **writer_kwargs) as writer:
-                while True:
-                    item = frame_q.get()
-                    try:
-                        if item is sentinel:
-                            break
-                        if not stop_event.is_set():
-                            writer.append_data(item)
-                    finally:
-                        del item
-                        frame_q.task_done()
-        except BaseException as exc:
-            writer_error.append(exc)
-            stop_event.set()
-            # Drain any remaining items so producer cannot deadlock
-            while True:
-                try:
-                    rem = frame_q.get_nowait()
-                    frame_q.task_done()
-                    if rem is sentinel:
-                        break
-                except queue.Empty:
-                    break
+            n_params = len(inspect.signature(progress_cb).parameters)
+        except Exception:
+            n_params = 2
 
-    encoder = threading.Thread(target=_encoder_thread, daemon=True)
-    encoder.start()
-    cancelled = False
-    try:
-        for idx, f in enumerate(frame_list):
-            if writer_error:
-                raise writer_error[0]
-            if progress_cb is not None and not progress_cb(idx, len(frame_list)):
-                cancelled = True
-                stop_event.set()
-                break
-            t_val = float(times[f]) if f < len(times) else float(f)
-            img = render_video_frame(
-                layers, f, z_index=z_index, layout_mode=layout_mode,
-                show_timestamp=show_timestamp, time_value=t_val, time_unit=unit,
-                speed_label=speed_label, show_scale_bar=show_scale_bar,
-                rois=rois, show_rois=show_rois, trace_snapshot=trace_snapshot,
-                overlay_config=overlay_config, match_viewer=match_viewer, total_frames=n_t,
-            )
-            while not stop_event.is_set():
-                try:
-                    frame_q.put(img, timeout=0.1)
-                    break
-                except queue.Full:
-                    continue
-            del img
-    except BaseException:
-        stop_event.set()
-        try:
-            frame_q.put(sentinel, timeout=1.0)
-        except queue.Full:
-            pass
-        encoder.join(timeout=5.0)
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-    else:
-        frame_q.put(sentinel)
-        encoder.join()
-        if writer_error:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise writer_error[0]
-        if cancelled:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            return False
-        os.replace(tmp_path, path)
-        return True
+        def _wrapped(done: int, total: int, stats: ExportStats) -> bool:
+            if n_params >= 3:
+                return bool(progress_cb(done, total, stats))
+            return bool(progress_cb(done, total))
 
+        wrapped_cb = _wrapped
 
-class VideoExportDialog(QDialog):
-    """Time-series MP4 / GIF exporter with synced fluorescence trace & event markers."""
-
-    def __init__(self, layers: list, *, rois: list | None = None,
-                 trace_snapshot: dict | None = None, current_z: int | None = None,
-                 overlay_config: OverlayConfig | None = None, parent=None):
-        super().__init__(parent)
-        self.layers = list(layers)
-        self.rois = list(rois or [])
-        self.trace_snapshot = trace_snapshot
-        self._current_z = current_z
-        self._overlay_config = overlay_config.clone() if overlay_config is not None else None
-
-        t_ax = _axis_index(self.layers[0], ('t', 'time')) if self.layers else None
-        data0 = self.layers[0].data[0] if (self.layers and self.layers[0].multiscale) else (self.layers[0].data if self.layers else np.zeros((1, 16, 16)))
-        n_t = int(data0.shape[t_ax]) if t_ax is not None else 1
-
-        self.setWindowTitle('Export Time-Series Video (MP4 / GIF)')
-        self.resize(420, 360)
-        layout = QVBoxLayout(self)
-        form = QFormLayout()
-
-        self.layout_combo = QComboBox()
-        self.layout_combo.addItem('Merged Image', 'merge')
-        if len(self.layers) > 1:
-            self.layout_combo.addItem('Multi-Channel Tiled + Merge', 'tiled')
-        for l in self.layers:
-            cname = channel_presentation(l)[0]
-            self.layout_combo.addItem(f'Channel: {cname}', cname)
-        form.addRow('Layout', self.layout_combo)
-
-        self.start_spin = QSpinBox()
-        self.start_spin.setRange(0, max(0, n_t - 1))
-        self.end_spin = QSpinBox()
-        self.end_spin.setRange(0, max(0, n_t - 1))
-        self.end_spin.setValue(max(0, n_t - 1))
-        self.step_spin = QSpinBox()
-        self.step_spin.setRange(1, max(1, n_t))
-        self.fps_spin = QDoubleSpinBox()
-        self.fps_spin.setRange(1.0, 60.0)
-        self.fps_spin.setValue(10.0)
-        self.fps_spin.setSuffix(' fps')
-
-        form.addRow('Start Frame', self.start_spin)
-        form.addRow('End Frame', self.end_spin)
-        form.addRow('Frame Step', self.step_spin)
-        form.addRow('Playback FPS', self.fps_spin)
-        layout.addLayout(form)
-
-        self.match_viewer_cb = QCheckBox('Match Viewer Style (Overlay Studio)')
-        self.match_viewer_cb.setChecked(self._overlay_config is not None)
-        self.match_viewer_cb.setEnabled(self._overlay_config is not None)
-        self.ts_cb = QCheckBox('Show Timestamp')
-        self.ts_cb.setChecked(True)
-        self.speed_cb = QCheckBox('Show Playback Speed Multiplier (e.g. 5×)')
-        self.speed_cb.setChecked(True)
-        self.scale_cb = QCheckBox('Show Scale Bar')
-        self.scale_cb.setChecked(
-            self._overlay_config.scale_bar.visible if self._overlay_config is not None else True
-        )
-        self.roi_cb = QCheckBox('Overlay ROIs & Contours')
-        self.roi_cb.setChecked(bool(self.rois))
-        self.roi_cb.setEnabled(bool(self.rois))
-        has_trace = bool(trace_snapshot and trace_snapshot.get('series'))
-        self.trace_cb = QCheckBox('Sync Live Fluorescence Curve & Event Markers')
-        self.trace_cb.setChecked(has_trace)
-        self.trace_cb.setEnabled(has_trace)
-        for cb in (self.match_viewer_cb, self.ts_cb, self.speed_cb, self.scale_cb, self.roi_cb, self.trace_cb):
-            layout.addWidget(cb)
-
-        btns = QHBoxLayout()
-        exp_btn = QPushButton('Export MP4 / GIF…')
-        exp_btn.setDefault(True)
-        exp_btn.clicked.connect(self._export)
-        cancel_btn = QPushButton('Cancel')
-        cancel_btn.clicked.connect(self.reject)
-        btns.addStretch(1)
-        btns.addWidget(cancel_btn)
-        btns.addWidget(exp_btn)
-        layout.addLayout(btns)
-
-    def _export(self):
-        path, _ = QFileDialog.getSaveFileName(self, 'Export Video', 'timelapse.mp4',
-                                              'MP4 Video (*.mp4);;Animated GIF (*.gif)')
-        if not path:
-            return
-        prog = QProgressDialog('Rendering video frames…', 'Cancel', 0, 100, self)
-        prog.setWindowModality(Qt.WindowModality.WindowModal)
-
-        def _cb(done, total):
-            prog.setMaximum(max(1, total))
-            prog.setValue(done)
-            return not prog.wasCanceled()
-
-        try:
-            ok = export_video_file(
-                path, self.layers,
-                start_frame=self.start_spin.value(),
-                end_frame=self.end_spin.value(),
-                step=self.step_spin.value(),
-                fps=self.fps_spin.value(),
-                z_index=self._current_z,
-                layout_mode=self.layout_combo.currentData(),
-                show_timestamp=self.ts_cb.isChecked(),
-                show_speed=self.speed_cb.isChecked(),
-                show_scale_bar=self.scale_cb.isChecked(),
-                rois=self.rois,
-                show_rois=self.roi_cb.isChecked(),
-                trace_snapshot=self.trace_snapshot if self.trace_cb.isChecked() else None,
-                progress_cb=_cb,
-                overlay_config=self._overlay_config,
-                match_viewer=self.match_viewer_cb.isChecked(),
-            )
-            prog.close()
-            if ok:
-                QMessageBox.information(self, 'Video Exported', f'Saved video to:\n{path}')
-                self.accept()
-        except Exception as exc:
-            prog.close()
-            QMessageBox.warning(self, 'Video Export Failed', str(exc))
+    stats = run_video_export_snapshot(
+        out_path,
+        snap,
+        progress_cb=wrapped_cb,
+        cancel_event=cancel_event,
+    )
+    if return_stats:
+        return stats
+    return not stats.cancelled

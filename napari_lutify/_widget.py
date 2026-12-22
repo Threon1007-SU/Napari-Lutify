@@ -846,7 +846,7 @@ class NapariLutify(QWidget):
         exp_menu = QMenu('Export', main_menu)
         exp_menu.addAction('Publication Figure (PNG / TIFF / PDF / SVG)…', self._open_figure_export)
         exp_menu.addAction('Calibrated OME-TIFF…', self._export_current_ome_tiff)
-        exp_menu.addAction('Time-Series Video (MP4 / GIF)…', self._open_video_export)
+        exp_menu.addAction('Time-Series Video (MP4 / MKV / GIF)…', self._open_video_export)
         exp_menu.addSeparator()
         exp_menu.addAction('ROI Measurements (CSV / XLSX)…', lambda: self._export_roi_measurements(self.roi_manager.selected_or_visible_ids()))
         main_menu.insertMenu(before, exp_menu)
@@ -1756,10 +1756,35 @@ class NapariLutify(QWidget):
             return
         _, z_val = self._current_t_z()
         rois = self.roi_model.rois_for_scene(self._scene_key)
+        sel_ids = self.roi_manager.selected_or_visible_ids() if hasattr(self, 'roi_manager') else []
+        selected_roi = next((r for r in rois if r.roi_id in sel_ids), (rois[0] if rois else None))
         snap = self.time_trace_panel.get_snapshot_for_video()
+        open_groups = []
+        for g_key, grp in self._groups.items():
+            g_scene = grp.scene
+            if g_scene is None or not g_scene.images:
+                continue
+            ref = g_scene.images[0]
+            t_ax = _axis_index(ref, ('t', 'time'))
+            d0 = ref.data[0] if getattr(ref, 'multiscale', False) else ref.data
+            n_f = int(d0.shape[t_ax]) if t_ax is not None else 1
+            open_groups.append({
+                'name': grp.name,
+                'layers': list(g_scene.images),
+                'rois': self.roi_model.rois_for_scene((g_key, grp.active_scene)),
+                'n_frames': n_f,
+            })
         dlg = VideoExportDialog(
-            scene.images, rois=rois, trace_snapshot=snap, current_z=z_val,
-            overlay_config=self.overlay_config, parent=self,
+            scene.images,
+            rois=rois,
+            selected_roi=selected_roi,
+            trace_snapshot=snap,
+            current_z=z_val,
+            viewer=self.viewer,
+            overlay_config=self.overlay_config,
+            open_groups=open_groups,
+            is_dark=self._is_dark_ui(),
+            parent=self,
         )
         dlg.exec()
 

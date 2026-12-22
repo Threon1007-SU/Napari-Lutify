@@ -29,8 +29,16 @@ from napari_lutify._display_tools import (
     ImagePropertiesDialog, LinkViewsDialog, MagnifierDialog, PinnedInset, render_channels_rgb,
 )
 from napari_lutify._export import (
-    compose_publication_figure, export_ome_tiff, export_video_file, save_publication_figure,
+    BatchVideoExportDialog, CropRegion, EncodingConfig, ResolutionSpec,
+    TestExportCompareDialog, VideoExportDialog, build_video_export_snapshot,
+    compose_publication_figure, compute_frame_quality_metrics, compute_video_layout,
+    crop_from_roi_bounds, crop_from_viewer_camera, decode_video_frames_ffmpeg,
+    export_ome_tiff, export_video_file, render_single_preview_frame,
+    render_video_frame, resolve_and_probe_encoder, run_video_export_snapshot,
+    save_publication_figure,
 )
+from napari_lutify._overlay_style import BUILTIN_PRESETS, OverlayConfig, ScaleBarStyle
+from napari_lutify._video_export import PanelSpec
 from napari_lutify._lut_controls import compute_saturation_stats, sample_layer_pixels
 from napari_lutify._measurements import magic_wand_segment
 from napari_lutify._plane_cache import PLANE_CACHE
@@ -1138,6 +1146,593 @@ class ReviewAcceptanceTests(unittest.TestCase):
             QTest.qWait(40)
             self.assertTrue(line.menu().isVisible())
             line.menu().close()
+        finally:
+            v.close()
+            QTest.qWait(60)
+
+
+class VideoExportAcceptanceTests(unittest.TestCase):
+    """Comprehensive §8.2 acceptance tests for pixel-exact, high-fidelity, high-speed video export."""
+
+    @classmethod
+    def setUpClass(cls):
+        from qtpy.QtWidgets import QApplication
+        cls._qapp = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self._temp = TemporaryDirectory()
+        self.tmp_dir = Path(self._temp.name)
+
+    def tearDown(self):
+        self._temp.cleanup()
+
+    @staticmethod
+    def _make_layer(data: np.ndarray, *, name: str = '488', colormap='green',
+                    scale=(1.0, 0.25, 0.25), units=('pixel', 'micrometer', 'micrometer'),
+                    axis_labels=('T', 'Y', 'X'), clims=(0.0, 1000.0), gamma=1.0,
+                    opacity=1.0, visible=True, metadata: dict | None = None):
+        from napari.layers import Image
+        meta = dict(metadata or {})
+        meta.setdefault('napari_lutify_name', name)
+        return Image(
+            data,
+            name=name,
+            colormap=colormap,
+            contrast_limits=clims,
+            gamma=gamma,
+            opacity=opacity,
+            visible=visible,
+            scale=scale,
+            units=units,
+            axis_labels=axis_labels,
+            metadata=meta,
+        )
+
+    def test_spatial_pixels_exact_grid_edges_odd_dims_nonsquare_and_layout_table(self):
+        # 1) Exact §2.2 layout table verification on 1200x1200 dual-channel image
+        sp_ch0 = PanelSpec('channel', '561', '561', '#FF8388', (1,))
+        sp_ch1 = PanelSpec('channel', '488', '488', '#69E696', (2,))
+        sp_m = PanelSpec('merge', 'Merge', 'Merge', '#FFFFFF', (1, 2))
+        enc_hq = EncodingConfig.from_preset('high_quality')
+        for panels, has_trace, exp_panel, exp_final in (
+            ([sp_m], False, (1200, 1200), (1200, 1200)),
+            ([sp_ch0, sp_ch1], False, (1200, 1200), (2400, 1200)),
+            ([sp_ch0, sp_ch1, sp_m], False, (1200, 1200), (3600, 1200)),
+            ([sp_m], True, (1200, 1200), (1200, 1600)),
+            ([sp_ch0, sp_ch1, sp_m], True, (1200, 1200), (3600, 1600)),
+        ):
+            lay = compute_video_layout(
+                1200, 1200, panels,
+                resolution=ResolutionSpec(preset='original'),
+                encoding=enc_hq,
+                panel_spacing=0, outer_margin=0,
+                has_trace=has_trace, trace_height=400 if has_trace else 0, trace_gap=0,
+            )
+            self.assertEqual((lay.panels[0].w, lay.panels[0].h), exp_panel)
+            self.assertEqual((lay.final_w, lay.final_h), exp_final)
+
+        # 2) Odd non-square dimensions (H=137, W=121) with 1px grid + 4 corner markers
+        H, W, T = 137, 121, 3
+        arr = np.zeros((T, H, W), dtype=np.uint16)
+        arr[:, ::2, ::2] = 600
+        # Bright 4 corner pixels + center cross
+        for y, x in ((0, 0), (0, W - 1), (H - 1, 0), (H - 1, W - 1)):
+            arr[:, y, x] = 1000
+        arr[:, H // 2, :] = 900
+        layer = self._make_layer(arr, name='488', colormap='green', clims=(0.0, 1000.0))
+        ref0 = render_channels_rgb([layer], t_index=0)
+
+        # Lossless RGB (FFV1 MKV): mod 1 -> EXACT 137x121, bit-exact max_diff == 0!
+        mkv_path = self.tmp_dir / 'odd_lossless.mkv'
+        st_ll = export_video_file(
+            mkv_path, [layer], start_frame=0, end_frame=2, fps=10.0,
+            encoding=EncodingConfig.from_preset('lossless_rgb'),
+            show_timestamp=False, show_speed=False, show_scale_bar=False,
+            return_stats=True,
+        )
+        self.assertEqual(st_ll.final_shape, (H, W))
+        dec_ll = decode_video_frames_ffmpeg(mkv_path, W, H)
+        self.assertEqual(dec_ll.shape, (T, H, W, 3))
+        self.assertTrue(np.array_equal(dec_ll[0], ref0))
+        # Verify all 4 corner markers survived at exact coordinates
+        for y, x in ((0, 0), (0, W - 1), (H - 1, 0), (H - 1, W - 1)):
+            self.assertGreater(int(dec_ll[0, y, x, 1]), 245)
+
+        # Publication 4:4:4 (yuv444p): mod 1 -> EXACT 137x121 (zero padding!)
+        p444 = self.tmp_dir / 'odd_444.mp4'
+        st_444 = export_video_file(
+            p444, [layer], start_frame=0, end_frame=2, fps=10.0,
+            encoding=EncodingConfig.from_preset('publication_444'),
+            show_timestamp=False, show_speed=False, show_scale_bar=False,
+            return_stats=True,
+        )
+        self.assertEqual(st_444.final_shape, (H, W))
+        self.assertEqual(st_444.pix_fmt_used, 'yuv444p')
+        dec_444 = decode_video_frames_ffmpeg(p444, W, H)
+        self.assertEqual(dec_444.shape, (T, H, W, 3))
+
+        # High Quality (yuv420p): minimal mod-2 padding -> 138x122 (+1 R, +1 B, NOT mod 16!)
+        p420 = self.tmp_dir / 'odd_420.mp4'
+        st_420 = export_video_file(
+            p420, [layer], start_frame=0, end_frame=2, fps=10.0,
+            encoding=EncodingConfig.from_preset('high_quality'),
+            show_timestamp=False, show_speed=False, show_scale_bar=False,
+            return_stats=True,
+        )
+        self.assertEqual(st_420.final_shape, (H + 1, W + 1))
+        dec_420 = decode_video_frames_ffmpeg(p420, W + 1, H + 1)
+        self.assertEqual(dec_420.shape, (T, H + 1, W + 1, 3))
+        # Valid active region [:H, :W] keeps bright center horizontal line at exact row H//2
+        self.assertGreater(float(dec_420[0, H // 2, :W, 1].mean()), 190.0)
+
+        # Fixed canvas Fit (letterbox) vs explicit Crop to Fill on 160x80 non-square source
+        lay_fit = compute_video_layout(
+            80, 160, [sp_m],
+            resolution=ResolutionSpec(preset='custom_canvas', canvas_width=200, canvas_height=200, fit_mode='fit'),
+            encoding=enc_hq,
+        )
+        self.assertEqual((lay_fit.panels[0].w, lay_fit.panels[0].h), (200, 100))
+        self.assertEqual(lay_fit.panels[0].y, 50)
+        lay_crop = compute_video_layout(
+            80, 160, [sp_m],
+            resolution=ResolutionSpec(preset='custom_canvas', canvas_width=200, canvas_height=200, fit_mode='crop'),
+            encoding=enc_hq,
+        )
+        self.assertEqual((lay_crop.panels[0].w, lay_crop.panels[0].h), (200, 200))
+        self.assertGreater(lay_crop.panels[0].src_crop_offset_x, 30.0)
+
+    def test_color_fidelity_red_green_lines_weak_signal_444_vs_420_and_strict_refusal(self):
+        H, W, T = 128, 128, 4
+        red = np.zeros((T, H, W), dtype=np.uint16)
+        grn = np.zeros((T, H, W), dtype=np.uint16)
+        # Alternating 1px red/green horizontal & vertical fine lines
+        red[:, 8:56:2, 8:56] = 950
+        grn[:, 9:56:2, 8:56] = 950
+        red[:, 8:56, 68:116:2] = 900
+        grn[:, 8:56, 69:116:2] = 900
+        # Grayscale step wedge (both channels) + weak fluorescence spots
+        for k in range(8):
+            val = int((k + 1) * 110)
+            red[:, 64:92, k * 16:(k + 1) * 16] = val
+            grn[:, 64:92, k * 16:(k + 1) * 16] = val
+        # Weak signal zone (low intensity fluorescence)
+        grn[:, 100:120, 16:48] = 45
+        red[:, 100:120, 64:96] = 45
+
+        l_r = self._make_layer(red, name='561', colormap='red', clims=(0.0, 1000.0))
+        l_g = self._make_layer(grn, name='488', colormap='green', clims=(0.0, 1000.0))
+        indep_ref = render_channels_rgb([l_r, l_g], t_index=0)
+
+        # 1) Lossless RGB FFV1 MKV: strictly bit-exact vs independent float reference
+        ll_path = self.tmp_dir / 'rg_lossless.mkv'
+        export_video_file(
+            ll_path, [l_r, l_g], start_frame=0, end_frame=T - 1, fps=10.0,
+            encoding=EncodingConfig.from_preset('lossless_rgb'),
+            show_timestamp=False, show_speed=False, show_scale_bar=False,
+        )
+        dec_ll = decode_video_frames_ffmpeg(ll_path, W, H)
+        m_ll = compute_frame_quality_metrics(indep_ref, dec_ll[0])
+        self.assertEqual(m_ll['max_abs_err'], 0.0)
+        self.assertTrue(math.isinf(m_ll['psnr_db']))
+
+        # 2) Publication 4:4:4 (yuv444p) vs High Quality (yuv420p) on sharp 1px R/G lines
+        p420 = self.tmp_dir / 'rg_420.mp4'
+        p444 = self.tmp_dir / 'rg_444.mp4'
+        export_video_file(
+            p420, [l_r, l_g], start_frame=0, end_frame=T - 1, fps=10.0,
+            encoding=EncodingConfig(preset='high_quality', container='mp4', encoder='libx264', hw_accel='cpu',
+                                    pix_fmt='yuv420p', x264_preset='veryfast', x264_crf=17),
+            show_timestamp=False, show_speed=False, show_scale_bar=False,
+        )
+        export_video_file(
+            p444, [l_r, l_g], start_frame=0, end_frame=T - 1, fps=10.0,
+            encoding=EncodingConfig.from_preset('publication_444'),
+            show_timestamp=False, show_speed=False, show_scale_bar=False,
+        )
+        m420 = compute_frame_quality_metrics(indep_ref, decode_video_frames_ffmpeg(p420, W, H)[0])
+        m444 = compute_frame_quality_metrics(indep_ref, decode_video_frames_ffmpeg(p444, W, H)[0])
+        self.assertGreater(m444['psnr_R'], m420['psnr_R'] + 5.0)
+        self.assertGreater(m444['psnr_G'], m420['psnr_G'] + 5.0)
+        self.assertGreater(m444['psnr_db'], 36.0)
+        self.assertGreater(m444['ssim'], 0.96)
+
+        # 3) Strict fidelity refusal (§6): lossless RGB to .mp4 MUST fail explicitly
+        with self.assertRaises(ValueError):
+            resolve_and_probe_encoder(EncodingConfig.from_preset('lossless_rgb'), 128, 128, 10.0, path_suffix='.mp4')
+
+        # Explicit NVENC failure MUST raise RuntimeError, while Auto cleanly falls back to libx264
+        def _fake_probe(enc_name, w, h, pf, fps, args):
+            if enc_name == 'h264_nvenc':
+                return False, 'Mock NVENC unavailable'
+            return True, ''
+
+        with patch('napari_lutify._video_export._probe_ffmpeg_encoder', side_effect=_fake_probe):
+            with self.assertRaises(RuntimeError):
+                resolve_and_probe_encoder(
+                    EncodingConfig(encoder='h264_nvenc', hw_accel='nvenc', pix_fmt='yuv420p'),
+                    128, 128, 10.0,
+                )
+            res_auto = resolve_and_probe_encoder(
+                EncodingConfig(encoder='auto', hw_accel='auto', pix_fmt='yuv444p'),
+                128, 128, 10.0,
+            )
+            self.assertEqual(res_auto.encoder, 'libx264')
+            self.assertEqual(res_auto.pix_fmt, 'yuv444p')
+            self.assertIn('NVENC', res_auto.fallback_reason)
+
+    def test_channels_hidden_duplicate_names_invalid_id_gamma_opacity_invert_and_processed_child(self):
+        from napari.utils.colormaps import Colormap
+        H, W = 64, 64
+        d1 = np.zeros((2, H, W), dtype=np.uint16)
+        d2 = np.zeros((2, H, W), dtype=np.uint16)
+        d3 = np.zeros((2, H, W), dtype=np.uint16)
+        d1[:, 8:28, 8:28] = 800       # top-left
+        d2[:, 36:56, 36:56] = 800     # bottom-right
+        d3[:, 8:28, 36:56] = 800      # top-right (hidden)
+
+        # Two channels BOTH named '488' + hidden third channel
+        ch_a = self._make_layer(d1, name='488', colormap='green', clims=(0.0, 1000.0))
+        ch_b = self._make_layer(d2, name='488', colormap='red', clims=(0.0, 1000.0))
+        ch_hid = self._make_layer(d3, name='405', colormap='blue', clims=(0.0, 1000.0), visible=False)
+
+        # Select duplicate channels strictly by unique layer_id
+        f_a = render_video_frame([ch_a, ch_b, ch_hid], 0, layout_mode=f'channel_id:{id(ch_a)}',
+                                 show_timestamp=False, show_scale_bar=False)
+        f_b = render_video_frame([ch_a, ch_b, ch_hid], 0, layout_mode=f'channel_id:{id(ch_b)}',
+                                 show_timestamp=False, show_scale_bar=False)
+        self.assertGreater(int(f_a[16, 16, 1]), 180)
+        self.assertEqual(int(f_a[44, 44, 0]), 0)
+        self.assertGreater(int(f_b[44, 44, 0]), 180)
+        self.assertEqual(int(f_b[16, 16, 1]), 0)
+
+        # Merge skips hidden ch_hid, whereas explicit channel_id selects hidden ch_hid
+        f_merge = render_video_frame([ch_a, ch_b, ch_hid], 0, layout_mode='merge',
+                                     show_timestamp=False, show_scale_bar=False)
+        self.assertEqual(int(f_merge[16, 44, 2]), 0)
+        f_hid = render_video_frame([ch_a, ch_b, ch_hid], 0, explicit_channel_id=id(ch_hid),
+                                   show_timestamp=False, show_scale_bar=False)
+        self.assertGreater(int(f_hid[16, 44, 2]), 180)
+
+        # Invalid channel ID & unknown name MUST raise ValueError (never silently fallback to ch0)
+        with self.assertRaises(ValueError):
+            build_video_export_snapshot([ch_a, ch_b], start_frame=0, end_frame=1, explicit_channel_id=999999999)
+        with self.assertRaises(ValueError):
+            build_video_export_snapshot([ch_a, ch_b], start_frame=0, end_frame=1, layout_mode='nonexistent_channel')
+
+        # Gamma, opacity, inverted colormap, and custom Colormap match render_channels_rgb bit-for-bit
+        custom_cm = Colormap([[0.0, 0.0, 0.0, 1.0], [0.2, 0.8, 1.0, 1.0]], name='custom_cyan')
+        inv_cm = Colormap([[0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]], name='green_inv')
+        l_g = self._make_layer(d1, name='488', colormap=inv_cm, gamma=0.6, opacity=0.7, clims=(0.0, 1000.0))
+        l_c = self._make_layer(d2, name='Custom', colormap=custom_cm, gamma=1.6, opacity=0.85, clims=(0.0, 1000.0))
+        snap_cm = build_video_export_snapshot(
+            [l_g, l_c], start_frame=0, end_frame=0,
+            encoding=EncodingConfig.from_preset('lossless_rgb'),
+            show_timestamp=False, show_speed=False, show_scale_bar=False,
+        )
+        out_cm = render_single_preview_frame(snap_cm, 0)
+        ref_cm = render_channels_rgb([l_g, l_c], t_index=0)
+        self.assertTrue(np.array_equal(out_cm, ref_cm))
+
+        # Processed child layer MUST NOT bypass processing to raw ND2
+        proc_layer = self._make_layer(
+            da.from_array(d1, chunks=(1, H, W)), name='488 - Gaussian Blur',
+            metadata={'napari_lutify_child_image': True, 'napari_lutify_document_path': 'fake.nd2', 'channel_index': 0},
+        )
+        snap_proc = build_video_export_snapshot([proc_layer], start_frame=0, end_frame=0)
+        self.assertFalse(snap_proc.channels[0].is_raw_nd2)
+
+    def test_roi_and_scale_bar_accuracy_crop_scale_tiled_anisotropic_and_missing_calibration(self):
+        H, W = 200, 240
+        # Anisotropic pixel sizes: py_um=0.5, px_um=0.25 -> horizontal 10 µm bar = 40.0 px at 1:1!
+        arr = np.zeros((2, H, W), dtype=np.uint16)
+        arr[:, 60:120, 80:160] = 900
+        layer = self._make_layer(arr, name='488', colormap='green', scale=(1.0, 0.5, 0.25), clims=(0.0, 1000.0))
+
+        # Fixed 10 µm pure-bar Publication scale bar (no text, solid white bar -> exact pixel width measurable!)
+        cfg = OverlayConfig()
+        cfg.scale_bar.style = 'publication'
+        cfg.scale_bar.show_label = False
+        cfg.scale_bar.length_mode = 'fixed'
+        cfg.scale_bar.fixed_length = 10.0
+        cfg.scale_bar.fixed_unit = 'µm'
+        cfg.scale_bar.bar_thickness = 4.0
+        cfg.scale_bar.color_mode = 'white'
+        cfg.scale_bar.outline_enabled = False
+        cfg.scale_bar.shadow_enabled = False
+        cfg.scale_bar.bg_enabled = False
+        cfg.scale_bar.position = 'bottom_right'
+
+        # Verify theoretical bar length within <= 1 output pixel across 1:1, 50%, 200%, and cropped!
+        for name, crop, res, exp_bar_px in (
+            ('full_1x', None, ResolutionSpec(preset='original'), 40.0),
+            ('scale_50', None, ResolutionSpec(preset='50%', scale_factor=0.5), 20.0),
+            ('scale_200', None, ResolutionSpec(preset='200%', scale_factor=2.0), 80.0),
+            ('cropped_1x', CropRegion('selected_region', 40, 160, 60, 200), ResolutionSpec(preset='original'), 40.0),
+        ):
+            snap = build_video_export_snapshot(
+                [layer], start_frame=0, end_frame=0, crop=crop, resolution=res,
+                show_timestamp=False, show_speed=False, show_scale_bar=True,
+                overlay_config=cfg, match_viewer=True,
+            )
+            frame = render_single_preview_frame(snap, 0)
+            # Measure white bar pixels (R>220, G>220, B>220) in bottom half of frame
+            white_mask = (frame[:, :, 0] > 220) & (frame[:, :, 1] > 220) & (frame[:, :, 2] > 220)
+            ys, xs = np.where(white_mask)
+            self.assertGreater(len(xs), 10, f'No scale bar drawn in {name}')
+            measured_w = float(xs.max() - xs.min() + 1)
+            self.assertLessEqual(abs(measured_w - exp_bar_px), 1.0,
+                                 f'{name}: measured {measured_w} px vs theoretical {exp_bar_px} px')
+
+        # ROI contour alignment under Selected Region crop
+        roi_model = ROIManagerModel()
+        roi = roi_model.add_roi(
+            name='Box', color='#FF0000',
+            points=np.array([[60, 80], [60, 159], [119, 159], [119, 80]], float),
+            image_shape=(H, W),
+        )
+        crop_roi = crop_from_roi_bounds(roi, H, W)
+        self.assertEqual((crop_roi.y0, crop_roi.x0), (60, 80))
+        frame_roi = render_video_frame(
+            [layer], 0, crop=crop_roi, rois=[roi], show_rois=True,
+            show_timestamp=False, show_scale_bar=False,
+        )
+        # Red ROI border appears right along top edge of cropped panel (y=0..2)
+        self.assertGreater(int(frame_roi[:3, :, 0].max()), 150)
+
+        # Missing pixel calibration disables physical scale bar & warns; pixel unit ('px') allows pixel bar
+        uncal = self._make_layer(arr, name='488', scale=(1.0, 1.0, 1.0), units=('pixel', 'pixel', 'pixel'))
+        snap_uncal = build_video_export_snapshot(
+            [uncal], start_frame=0, end_frame=0, show_timestamp=False, show_scale_bar=True,
+            overlay_config=cfg, match_viewer=True,
+        )
+        self.assertTrue(bool(snap_uncal.calibration_warning))
+        frame_uncal = render_single_preview_frame(snap_uncal, 0)
+        white_uncal = (frame_uncal[:, :, 0] > 220) & (frame_uncal[:, :, 1] > 220) & (frame_uncal[:, :, 2] > 220)
+        self.assertEqual(int(white_uncal.sum()), 0)
+
+        cfg_px = cfg.clone()
+        cfg_px.scale_bar.unit_mode = 'px'
+        cfg_px.scale_bar.fixed_unit = 'px'
+        cfg_px.scale_bar.fixed_length = 30.0
+        snap_px = build_video_export_snapshot(
+            [uncal], start_frame=0, end_frame=0, show_timestamp=False, show_scale_bar=True,
+            overlay_config=cfg_px, match_viewer=True,
+        )
+        frame_px = render_single_preview_frame(snap_px, 0)
+        white_px = (frame_px[:, :, 0] > 220) & (frame_px[:, :, 1] > 220) & (frame_px[:, :, 2] > 220)
+        self.assertGreater(int(white_px.sum()), 40)
+
+    def test_frame_order_step_nonzero_start_uneven_timestamps_partial_trace_missing_time_and_gif_duration(self):
+        from PIL import Image as PILImage
+        T, H, W = 12, 80, 96
+        arr = np.zeros((T, H, W), dtype=np.uint16)
+        for t in range(T):
+            # Unique spatial bar at row t*5 encodes exact source frame number!
+            arr[t, t * 5:t * 5 + 3, 10:86] = 1000
+
+        # 1) Non-zero start_frame=2, end_frame=10, step=2 -> 5 exact frames [2, 4, 6, 8, 10]
+        uneven_ts = [0.0, 0.05, 0.25, 0.30, 0.35, 0.80, 0.85, 0.90, 1.50, 1.55, 1.60, 2.10]
+        layer_ts = self._make_layer(
+            arr, name='488', colormap='green', clims=(0.0, 1000.0),
+            scale=(0.1, 0.25, 0.25), units=('second', 'micrometer', 'micrometer'),
+            metadata={'napari_lutify_timestamps_s': uneven_ts},
+        )
+        snap = build_video_export_snapshot(
+            [layer_ts], start_frame=2, end_frame=10, step=2, fps=10.0,
+            show_timestamp=True, show_speed=True, show_scale_bar=False,
+        )
+        self.assertEqual(snap.frame_indices, (2, 4, 6, 8, 10))
+        self.assertTrue(snap.is_uneven_time)
+        self.assertIn('avg', snap.speed_label)
+
+        mp4_path = self.tmp_dir / 'stepped.mp4'
+        run_video_export_snapshot(mp4_path, snap)
+        dec = decode_video_frames_ffmpeg(mp4_path, W, H)
+        self.assertEqual(dec.shape[0], 5)
+        for out_i, src_f in enumerate((2, 4, 6, 8, 10)):
+            # Brightest row in green channel must correspond to src_f * 5!
+            row_means = dec[out_i, :, 10:86, 1].mean(axis=1)
+            peak_row = int(np.argmax(row_means))
+            self.assertIn(peak_row, range(src_f * 5, src_f * 5 + 3))
+
+        # 2) Partial trace coverage (frames 3..8 only) + Full & Progressive modes
+        partial_trace = {
+            'frames': np.arange(3, 9),
+            'times': np.array(uneven_ts[3:9], dtype=float),
+            'time_unit': 's',
+            'ylabel': 'F/F₀',
+            'series': [{'label': 'Cell 1', 'color': '#69E696', 'raw': np.linspace(1.0, 2.0, 6), 'smoothed': None}],
+            'events': [ExperimentalEvent('e1', 'ATP', 0.35, 0.85, '#FACC15')],
+        }
+        for mode in ('full', 'progressive'):
+            snap_tr = build_video_export_snapshot(
+                [layer_ts], start_frame=0, end_frame=11, step=1, fps=10.0,
+                trace_snapshot=partial_trace, trace_mode=mode, trace_height=200,
+                show_timestamp=False, show_scale_bar=False,
+            )
+            f_out = render_single_preview_frame(snap_tr, 0)    # out of trace range!
+            f_in1 = render_single_preview_frame(snap_tr, 4)    # inside trace range
+            f_in2 = render_single_preview_frame(snap_tr, 7)    # later inside trace range
+            tx, ty, tw, th = snap_tr.layout.trace_rect
+            # Detect pure red cursor pixels (239, 68, 68) inside trace area
+            def _cursor_xs(frame):
+                sub = frame[ty:ty + th, tx:tx + tw]
+                mask = (sub[:, :, 0] > 220) & (sub[:, :, 1] < 90) & (sub[:, :, 2] < 90)
+                return np.where(mask)[1]
+            self.assertEqual(len(_cursor_xs(f_out)), 0, f'{mode}: out-of-range frame must hide cursor')
+            xs1, xs2 = _cursor_xs(f_in1), _cursor_xs(f_in2)
+            self.assertGreater(len(xs1), 20)
+            self.assertGreater(len(xs2), 20)
+            self.assertGreater(float(xs2.mean()), float(xs1.mean()))
+
+        # 3) Missing time basis hides physical time & playback speed
+        layer_notime = self._make_layer(
+            arr, name='488', scale=(1.0, 0.25, 0.25), units=('pixel', 'micrometer', 'micrometer'),
+        )
+        snap_nt = build_video_export_snapshot(
+            [layer_notime], start_frame=0, end_frame=3, fps=10.0,
+            show_timestamp=True, show_speed=True, show_frame_counter=False, show_scale_bar=False,
+        )
+        self.assertNotEqual(snap_nt.time_unit, 's')
+        self.assertEqual(snap_nt.speed_label, '')
+        f_nt_ts = render_single_preview_frame(snap_nt, 0)
+        snap_nt_off = build_video_export_snapshot(
+            [layer_notime], start_frame=0, end_frame=3, fps=10.0,
+            show_timestamp=False, show_speed=False, show_frame_counter=False, show_scale_bar=False,
+        )
+        f_nt_off = render_single_preview_frame(snap_nt_off, 0)
+        self.assertTrue(np.array_equal(f_nt_ts, f_nt_off))
+
+        # 4) Streaming GIF exact frame count & total duration round-trip (6 frames @ 10 fps = 600 ms)
+        gif_path = self.tmp_dir / 'exact_dur.gif'
+        ok = export_video_file(
+            gif_path, [layer_ts], start_frame=0, end_frame=5, step=1, fps=10.0,
+            show_timestamp=False, show_scale_bar=False,
+        )
+        self.assertTrue(ok)
+        with PILImage.open(gif_path) as gim:
+            n_g = getattr(gim, 'n_frames', 1)
+            self.assertEqual(n_g, 6)
+            durs = []
+            for gi in range(n_g):
+                gim.seek(gi)
+                durs.append(int(gim.info.get('duration', 0)))
+            self.assertEqual(sum(durs), 600)
+
+    def test_stability_cancellation_disk_error_nonblocking_gui_test_export_and_batch(self):
+        import threading
+        T, H, W = 16, 80, 96
+        arr = np.zeros((T, H, W), dtype=np.uint16)
+        for t in range(T):
+            arr[t, 20:60, 20 + t * 2:40 + t * 2] = 900
+        l1 = self._make_layer(arr, name='488', colormap='green', scale=(0.2, 0.25, 0.25),
+                              units=('second', 'micrometer', 'micrometer'), clims=(0.0, 1000.0))
+        l2 = self._make_layer(arr // 2, name='561', colormap='red', scale=(0.2, 0.25, 0.25),
+                              units=('second', 'micrometer', 'micrometer'), clims=(0.0, 1000.0))
+
+        # 1) Pre-existing file stays intact & zero temp files / orphan threads on cancel
+        existing = self.tmp_dir / 'keep_me.mp4'
+        existing.write_bytes(b'ORIGINAL_INTACT_BYTES')
+        snap = build_video_export_snapshot([l1, l2], start_frame=0, end_frame=T - 1, fps=10.0)
+        st_c = run_video_export_snapshot(existing, snap, progress_cb=lambda d, _t, _s: d < 2)
+        self.assertTrue(st_c.cancelled)
+        self.assertEqual(existing.read_bytes(), b'ORIGINAL_INTACT_BYTES')
+        self.assertEqual(list(self.tmp_dir.glob('*.tmp*')), [])
+        alive = [th.name for th in threading.enumerate() if th.name.startswith('lutify-video-')]
+        self.assertEqual(alive, [])
+
+        # 2) Simulated write failure cleans up temp file & preserves existing target
+        with patch('napari_lutify._video_export._FFmpegPipeWriter.write_frame', side_effect=OSError('No space left on device')):
+            with self.assertRaises(OSError):
+                run_video_export_snapshot(existing, snap)
+        self.assertEqual(existing.read_bytes(), b'ORIGINAL_INTACT_BYTES')
+        self.assertEqual(list(self.tmp_dir.glob('*.tmp*')), [])
+
+        # 3) Live GUI test: VideoExportDialog preview 100%/200%, non-blocking export, Test Export, Batch Export
+        v = Viewer(show_welcome_screen=False)
+        try:
+            _, b = v.window.add_plugin_dock_widget(PLUGIN_NAME)
+            QTest.qWait(140)
+            p1 = self.tmp_dir / 'file_a.ome.tif'
+            p2 = self.tmp_dir / 'file_b.ome.tif'
+            stack = np.stack([arr[:8], arr[:8] // 2], axis=1)
+            for p in (p1, p2):
+                tifffile.imwrite(
+                    p, stack, ome=True, photometric='minisblack',
+                    metadata={
+                        'axes': 'TCYX', 'PhysicalSizeX': 0.25, 'PhysicalSizeY': 0.25,
+                        'TimeIncrement': 0.2, 'TimeIncrementUnit': 's',
+                        'Channel': {'Name': ['488', '561']},
+                    },
+                )
+            b.open_paths([str(p1), str(p2)])
+            QTest.qWait(160)
+
+            open_groups = [
+                {'name': g.name, 'layers': list(g.scene.images), 'rois': [], 'n_frames': 8}
+                for g in b._groups.values()
+            ]
+            dlg = VideoExportDialog(
+                b._scene.images, viewer=v, overlay_config=b.overlay_config,
+                open_groups=open_groups, is_dark=True, parent=b,
+            )
+            dlg.show()
+            QTest.qWait(120)
+            # Default is Original (1:1)
+            self.assertEqual(dlg.res_combo.currentData(), 'original')
+            self.assertEqual((dlg._last_snapshot.layout.final_w, dlg._last_snapshot.layout.final_h), (W, H))
+
+            # Preview zoom 100% -> exact 1:1 output pixels; 200% -> exact 2x pixels!
+            dlg.zoom_buttons['100%'].click()
+            QTest.qWait(40)
+            self.assertEqual((dlg.preview_label.pixmap().width(), dlg.preview_label.pixmap().height()), (W, H))
+            dlg.zoom_buttons['200%'].click()
+            QTest.qWait(40)
+            self.assertEqual((dlg.preview_label.pixmap().width(), dlg.preview_label.pixmap().height()), (W * 2, H * 2))
+
+            # Current View camera crop maps zoomed viewer viewport back to data pixel bounds
+            (v.scene.camera if getattr(v, 'scene', None) is not None else v.camera).zoom = 12.0
+            QTest.qWait(40)
+            cv_crop = crop_from_viewer_camera(v, b._scene.images[0])
+            self.assertEqual(cv_crop.mode, 'current_view')
+            self.assertLessEqual(cv_crop.width, W)
+            self.assertLessEqual(cv_crop.height, H)
+            self.assertGreater(cv_crop.width, 0)
+            self.assertGreater(cv_crop.height, 0)
+
+            # Source read failure (e.g. closed/unmounted source) cleans up temp file & preserves existing target
+            broken_snap = build_video_export_snapshot([l1], start_frame=0, end_frame=4, fps=10.0)
+            with patch('napari_lutify._video_export._SequentialFrameReader.read_frame_planes',
+                       side_effect=OSError('Source file closed or unreadable')):
+                with self.assertRaises(OSError):
+                    run_video_export_snapshot(existing, broken_snap)
+            self.assertEqual(existing.read_bytes(), b'ORIGINAL_INTACT_BYTES')
+            self.assertEqual(list(self.tmp_dir.glob('*.tmp*')), [])
+
+            # Non-blocking background export via GUI
+            gui_out = self.tmp_dir / 'gui_bg.mp4'
+            dlg.start_export_to_path(gui_out)
+            for _ in range(160):
+                QTest.qWait(30)
+                if dlg._worker_thread is None and dlg._last_export_stats is not None:
+                    break
+            self.assertIsNotNone(dlg._last_export_stats)
+            self.assertFalse(dlg._last_export_stats.cancelled)
+            self.assertTrue(gui_out.is_file())
+            self.assertEqual(decode_video_frames_ffmpeg(gui_out, W, H).shape[0], 8)
+
+            # Test Export real encode+decode side-by-side comparison dialog
+            dlg._run_test_export()
+            for _ in range(160):
+                QTest.qWait(30)
+                if dlg._test_dialog is not None:
+                    break
+            self.assertIsNotNone(dlg._test_dialog)
+            self.assertIn('PSNR', dlg._test_dialog.metrics_lbl.text())
+            dlg._test_dialog.close()
+
+            # Batch Video Export across both open files
+            batch_dir = self.tmp_dir / 'batch_videos'
+            bdlg = BatchVideoExportDialog(
+                open_groups,
+                lambda grp: dlg.build_snapshot(
+                    layers=grp['layers'], start_frame=0, end_frame=grp['n_frames'] - 1,
+                    crop_override=CropRegion('full', 0, H, 0, W),
+                ),
+                container='mp4', is_dark=True, parent=dlg,
+            )
+            bdlg.set_output_dir(batch_dir)
+            bdlg._start_batch()
+            for _ in range(200):
+                QTest.qWait(30)
+                if bdlg._thread is None and len(bdlg.last_report) == 2:
+                    break
+            self.assertEqual(len(bdlg.last_report), 2)
+            self.assertTrue(all(r['ok'] for r in bdlg.last_report))
+            self.assertTrue((batch_dir / 'file_a.mp4').is_file())
+            self.assertTrue((batch_dir / 'file_b.mp4').is_file())
+            bdlg.close()
+            dlg.close()
         finally:
             v.close()
             QTest.qWait(60)

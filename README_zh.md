@@ -122,7 +122,7 @@
 ### 九、科研制图与同步视频导出（`Export` 菜单）
 - **论文级多通道排版导出（`Match Viewer`）**：自由排序通道与 Merge 位置，配置行列、间距、黑白背景、面板编号（`A, B, C`）、局部放大图与矢量 ROI，一键同步 **Overlay Studio** 样式。支持 **PNG**、**TIFF** 及 **PDF / SVG**（原始分辨率栅格图配合 Adobe Illustrator 可直接编辑的矢量文字、比例尺与轮廓）。
 - **原始校准 OME-TIFF 导出**：逐平面流式写入，完整保留多维轴与物理标定信息，默认不叠加任何画布标注，保证定量数据纯净。
-- **时间序列同步视频导出（`MP4` / `GIF`）**：支持自定义帧率、起止帧与步长、真实采集时间戳、倍速标注（如 `5×`）、多通道平铺、ROI 叠加、Overlay Studio 统一样式，以及**同步荧光曲线与实验事件标记同框导出**。
+- **高速像素级时间序列视频导出（`MP4` / `MKV` / `GIF`）**：默认 **`Original (1:1)`** 原始像素输出（零隐式缩放），内置预计算 LUT、ND2 持久化联合读取、离屏 `QPainter` 静态标注缓存及有界后台流水线，支持 `Auto` **NVIDIA NVENC** 硬件加速并自动回退至 **CPU（`libx264`）**。提供 **`High Quality`**、**`Fast Preview (50%)`**、**`Publication 4:4:4`**（清晰保留红绿微细结构）、**`Lossless RGB (FFV1 MKV)`** 无损预设，支持 **`Full Image` / `Current View` / `Selected Region`** 区域导出、`Fit` / `100%` / `200%` 实时预览、**`Test Export`** 真实编码前后同位对照（含 PSNR / SSIM）、**`Full` / `Progressive`** 同步荧光曲线与实验事件标记，以及**多文件批量视频导出**。
 
 ### 十、项目持久化（`.lutify`）与崩溃恢复（`Project` 菜单）
 - 轻量级 `.lutify` 项目清单默认引用原始大体积 `.nd2` / `.tif` 文件，将 Labels 和处理后衍生子图层内容去重压缩存于 `.lutify.assets/`。

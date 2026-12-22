@@ -1514,14 +1514,35 @@ class TimeTracePanel(QWidget):
             QMessageBox.warning(self, 'Export Failed', str(exc))
 
     def get_snapshot_for_video(self) -> dict:
-        """Return current normalized traces and events so Video Export can draw synced traces."""
+        """Return a frozen, thread-safe copy of current traces and events for video export (§3.3)."""
+        frames = self._data.get('frames')
+        times = self._data.get('times')
+        frozen_series = []
+        for s in self.canvas._series:
+            frozen_series.append({
+                'label': str(s.get('label', '')),
+                'color': str(s.get('color', '#69E696')),
+                'raw': np.asarray(s['raw'], dtype=np.float64).copy() if s.get('raw') is not None else None,
+                'smoothed': np.asarray(s['smoothed'], dtype=np.float64).copy() if s.get('smoothed') is not None else None,
+            })
+        frozen_events = [
+            ExperimentalEvent(
+                event_id=str(getattr(ev, 'event_id', '')),
+                name=str(getattr(ev, 'name', '')),
+                start_time=float(getattr(ev, 'start_time', 0.0)),
+                end_time=(float(ev.end_time) if getattr(ev, 'end_time', None) is not None else None),
+                color=str(getattr(ev, 'color', '#FACC15')),
+                notes=str(getattr(ev, 'notes', '')),
+            )
+            for ev in self._events
+        ]
         return {
-            'frames': self._data.get('frames'),
-            'times': self._data.get('times'),
-            'time_unit': self._data.get('time_unit', 'Frame'),
-            'ylabel': self.mode_combo.currentText(),
-            'series': list(self.canvas._series),
-            'events': list(self._events),
+            'frames': np.asarray(frames, dtype=np.int64).copy() if frames is not None else None,
+            'times': np.asarray(times, dtype=np.float64).copy() if times is not None else None,
+            'time_unit': str(self._data.get('time_unit', 'Frame')),
+            'ylabel': str(self.mode_combo.currentText()),
+            'series': frozen_series,
+            'events': frozen_events,
         }
 
 

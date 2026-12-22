@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
+import hashlib
 from math import ceil, floor, log10, sqrt
 
 import numpy as np
+from napari.utils.colormaps import Colormap
 from qtpy.QtCore import QPointF, QRectF, Qt, Signal
 from qtpy.QtGui import QColor, QImage, QPainter, QPen, QPixmap
 from qtpy.QtWidgets import (
@@ -53,48 +56,216 @@ def extract_2d_plane(layer, t_index: int | None = None, z_index: int | None = No
     return get_cached_2d_plane(layer, t_index=t_index, z_index=z_index, dims=dims, data_revision=data_revision)
 
 
+@dataclass(frozen=True)
+class ChannelLUTSpec:
+    """Thread-safe immutable snapshot of one channel's visual display mapping (excluding histogram-only flags)."""
+
+    layer_id: int
+    channel_index: int
+    name: str
+    color_hex: str
+    contrast_limits: tuple[float, float]
+    gamma: float
+    opacity: float
+    visible: bool
+    is_rgb: bool
+    colormap_name: str
+    colormap_colors: np.ndarray          # (N, 4) float32
+    colormap_controls: np.ndarray        # (N,) float32
+    colormap_interpolation: str          # 'linear' | 'zero'
+    blending: str = 'additive'
+    colormap_digest: str = ''
+
+    def cache_key(self, dtype_str: str) -> tuple:
+        return (
+            str(dtype_str),
+            round(float(self.contrast_limits[0]), 9),
+            round(float(self.contrast_limits[1]), 9),
+            round(float(self.gamma), 9),
+            round(float(self.opacity), 9),
+            bool(self.is_rgb),
+            self.colormap_digest,
+            self.colormap_interpolation,
+        )
+
+
+def snapshot_channel_lut_spec(layer, *, channel_index: int = 0) -> ChannelLUTSpec:
+    """Capture an immutable, thread-safe display spec from a live napari Image layer."""
+    cname, ccol = channel_presentation(layer)
+    cmap = layer.colormap
+    colors = np.ascontiguousarray(np.asarray(cmap.colors, dtype=np.float32))
+    controls = np.ascontiguousarray(np.asarray(cmap.controls, dtype=np.float32))
+    interp = str(getattr(cmap, 'interpolation', 'linear'))
+    if '.' in interp:
+        interp = interp.split('.')[-1].lower()
+    h = hashlib.blake2b(digest_size=12)
+    h.update(colors.tobytes())
+    h.update(controls.tobytes())
+    h.update(interp.encode('ascii', errors='ignore'))
+    lo, hi = layer.contrast_limits
+    return ChannelLUTSpec(
+        layer_id=id(layer),
+        channel_index=int(channel_index),
+        name=str(cname),
+        color_hex=str(ccol),
+        contrast_limits=(float(lo), float(hi)),
+        gamma=float(layer.gamma),
+        opacity=float(layer.opacity),
+        visible=bool(layer.visible),
+        is_rgb=bool(getattr(layer, 'rgb', False)),
+        colormap_name=str(getattr(cmap, 'name', 'gray')),
+        colormap_colors=colors,
+        colormap_controls=controls,
+        colormap_interpolation=interp,
+        blending=str(getattr(layer, 'blending', 'additive')),
+        colormap_digest=h.hexdigest(),
+    )
+
+
+_LUT_CACHE: OrderedDict[tuple, np.ndarray] = OrderedDict()
+_LUT_CACHE_MAX = 64
+
+
+def _apply_cmap_1d(norm_1d: np.ndarray, spec: ChannelLUTSpec) -> np.ndarray:
+    """Evaluate a snapshotted napari Colormap on 1D normalized [0, 1] values -> (N, 3) float32."""
+    cmap = Colormap(
+        colors=spec.colormap_colors,
+        controls=spec.colormap_controls,
+        interpolation=spec.colormap_interpolation,
+        name=spec.colormap_name,
+    )
+    rgba = cmap.map(norm_1d)
+    return np.ascontiguousarray(rgba[..., :3], dtype=np.float32)
+
+
+def build_channel_lut(spec: ChannelLUTSpec, dtype) -> np.ndarray | None:
+    """Precompute an exact 256-entry (uint8) or 65,536-entry (uint16) float32 RGB LUT.
+
+    Returns None for float, signed/32-bit integer, or RGB inputs (which use exact direct mapping).
+    """
+    if spec.is_rgb:
+        return None
+    dt = np.dtype(dtype)
+    if dt == np.uint8:
+        n_entries = 256
+    elif dt == np.uint16:
+        n_entries = 65536
+    else:
+        return None
+
+    key = spec.cache_key(dt.str)
+    cached = _LUT_CACHE.get(key)
+    if cached is not None:
+        _LUT_CACHE.move_to_end(key)
+        return cached
+
+    lo, hi = spec.contrast_limits
+    denom = max(float(hi) - float(lo), 1e-12)
+    vals = np.arange(n_entries, dtype=np.float32)
+    norm = np.clip((vals - np.float32(lo)) / np.float32(denom), 0.0, 1.0)
+    gamma = float(spec.gamma)
+    if gamma != 1.0:
+        norm = np.power(norm, np.float32(gamma))
+    rgb = _apply_cmap_1d(norm, spec)
+    opacity = float(spec.opacity)
+    if opacity != 1.0:
+        rgb *= np.float32(opacity)
+
+    _LUT_CACHE[key] = rgb
+    while len(_LUT_CACHE) > _LUT_CACHE_MAX:
+        _LUT_CACHE.popitem(last=False)
+    return rgb
+
+
+def map_single_channel_float(
+    plane: np.ndarray,
+    spec: ChannelLUTSpec,
+    lut: np.ndarray | None = None,
+) -> np.ndarray:
+    """Map one 2D raw plane to float32 (H, W, 3) display contributions matching napari's pipeline."""
+    arr = np.asarray(plane)
+    if spec.is_rgb and arr.ndim == 3 and arr.shape[-1] >= 3:
+        if np.issubdtype(arr.dtype, np.integer):
+            hi = float(np.iinfo(arr.dtype).max)
+            rgb = np.clip(arr[..., :3].astype(np.float32) / np.float32(max(hi, 1.0)), 0.0, 1.0)
+        else:
+            rgb = np.clip(arr[..., :3].astype(np.float32), 0.0, 1.0)
+        if float(spec.opacity) != 1.0:
+            rgb *= np.float32(spec.opacity)
+        return rgb
+
+    if lut is None:
+        lut = build_channel_lut(spec, arr.dtype)
+    if lut is not None:
+        return lut[arr]
+
+    lo, hi = spec.contrast_limits
+    denom = max(float(hi) - float(lo), 1e-12)
+    norm = np.clip((arr.astype(np.float32) - np.float32(lo)) / np.float32(denom), 0.0, 1.0)
+    gamma = float(spec.gamma)
+    if gamma != 1.0:
+        norm = np.power(norm, np.float32(gamma))
+    rgb = _apply_cmap_1d(norm.ravel(), spec).reshape(*norm.shape, 3)
+    if float(spec.opacity) != 1.0:
+        rgb *= np.float32(spec.opacity)
+    return rgb
+
+
+def composite_channel_contributions(
+    contribs: list[np.ndarray],
+    *,
+    out_u8: np.ndarray | None = None,
+    accum_buf: np.ndarray | None = None,
+) -> np.ndarray:
+    """Sum float32 channel contributions using additive merge, then clamp, round, and quantize to uint8."""
+    if not contribs:
+        return np.zeros((16, 16, 3), dtype=np.uint8)
+    first = contribs[0]
+    shape = first.shape
+    if len(contribs) == 1:
+        merged = first
+    else:
+        if accum_buf is not None and accum_buf.shape == shape and accum_buf.dtype == np.float32:
+            np.copyto(accum_buf, first)
+            merged = accum_buf
+        else:
+            merged = first.astype(np.float32, copy=True)
+        for c in contribs[1:]:
+            if c.shape[:2] == shape[:2]:
+                np.add(merged, c, out=merged)
+        np.clip(merged, 0.0, 1.0, out=merged)
+
+    if out_u8 is not None and out_u8.shape == shape and out_u8.dtype == np.uint8:
+        tmp = np.multiply(merged, np.float32(255.0))
+        np.add(tmp, np.float32(0.5), out=tmp)
+        np.clip(tmp, 0.0, 255.0, out=tmp)
+        np.copyto(out_u8, tmp, casting='unsafe')
+        return out_u8
+    return np.clip(merged * np.float32(255.0) + np.float32(0.5), 0.0, 255.0).astype(np.uint8)
+
+
 def render_channels_rgb(layers, *, t_index: int | None = None, z_index: int | None = None,
                         selected_channel_name: str | None = None, dims=None) -> np.ndarray:
     """Composite one or more napari Image layers into an uint8 (H, W, 3) RGB image."""
     active = []
-    for layer in layers:
+    for idx, layer in enumerate(layers):
         if not layer.visible:
             continue
         cname = channel_presentation(layer)[0]
         if selected_channel_name and selected_channel_name != 'All' and cname != selected_channel_name:
             continue
-        active.append(layer)
+        active.append((idx, layer))
     if not active and layers:
-        active = [layers[0]]
+        active = [(0, layers[0])]
     if not active:
         return np.zeros((16, 16, 3), dtype=np.uint8)
 
-    accum = None
-    for layer in active:
+    contribs = []
+    for idx, layer in active:
         plane = extract_2d_plane(layer, t_index=t_index, z_index=z_index, dims=dims)
-        if layer.rgb and plane.ndim == 3 and plane.shape[-1] >= 3:
-            if np.issubdtype(plane.dtype, np.integer):
-                hi = float(np.iinfo(plane.dtype).max)
-                rgb = np.clip(plane[..., :3].astype(np.float32) / max(hi, 1.0), 0.0, 1.0)
-            else:
-                rgb = np.clip(plane[..., :3].astype(np.float32), 0.0, 1.0)
-        else:
-            lo, hi = layer.contrast_limits
-            denom = max(float(hi) - float(lo), 1e-12)
-            norm = np.clip((plane.astype(np.float32) - float(lo)) / denom, 0.0, 1.0)
-            gamma = float(layer.gamma)
-            if gamma != 1.0:
-                norm = np.power(norm, gamma)
-            rgba = layer.colormap.map(norm.ravel()).reshape(*norm.shape, 4)
-            rgb = rgba[..., :3].astype(np.float32)
-        rgb *= float(layer.opacity)
-        if accum is None:
-            accum = rgb
-        elif accum.shape[:2] == rgb.shape[:2]:
-            accum = np.clip(accum + rgb, 0.0, 1.0)
-    if accum is None:
-        return np.zeros((16, 16, 3), dtype=np.uint8)
-    return np.clip(accum * 255.0 + 0.5, 0, 255).astype(np.uint8)
+        spec = snapshot_channel_lut_spec(layer, channel_index=idx)
+        contribs.append(map_single_channel_float(plane, spec))
+    return composite_channel_contributions(contribs)
 
 
 def _numpy_rgb_to_qimage(rgb: np.ndarray) -> QImage:

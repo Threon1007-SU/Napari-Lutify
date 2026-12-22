@@ -364,6 +364,37 @@ class OverlayStudioExportParityTests(unittest.TestCase):
             orig_ch0 = np.asarray(layers[0].data)
             self.assertTrue(np.array_equal(raw_back[:, 0] if raw_back.ndim == 4 else raw_back[0], orig_ch0))
 
+    def test_video_overlay_studio_styles_dark_light_bg_and_auto_contrast(self):
+        with TemporaryDirectory() as tmp:
+            tpath = Path(tmp) / 'styled.ome.tif'
+            _make_multichannel_tiff(tpath, frames=2, h=128, w=160, px_um=0.25, py_um=0.25)
+            from napari_lutify._reader import read_microscopy
+            from napari.layers import Layer
+            layers = [Layer.create(d, opts, kind) for d, opts, kind in read_microscopy(str(tpath))]
+
+            for preset_name, canvas_bg in (
+                ('Classic', '#000000'),
+                ('High Contrast', '#000000'),
+                ('Scientific', '#FFFFFF'),
+            ):
+                cfg = BUILTIN_PRESETS[preset_name].clone()
+                cfg.panel_borders.canvas_bg = canvas_bg
+                cfg.panel_borders.visible = True
+                cfg.scale_bar.color_mode = 'auto_contrast' if preset_name == 'High Contrast' else 'white'
+                cfg.channel_labels.custom_names = {'488': 'GFP', '561': 'RFP'}
+                cfg.watermark.visible = True
+                cfg.watermark.text = 'Lutify'
+
+                frame = render_video_frame(
+                    layers, 0, layout_mode='tiled', panel_spacing=8, outer_margin=6,
+                    overlay_config=cfg, match_viewer=True,
+                )
+                # 3 panels x 160 + 2*8 spacing + 2*6 margin = 508 px; H = 128 + 12 = 140 px
+                self.assertEqual(frame.shape, (140, 508, 3))
+                # Corner margin pixel reflects configured dark/light canvas_bg
+                expected_bg = 255 if canvas_bg == '#FFFFFF' else 0
+                self.assertEqual(int(frame[0, 0, 0]), expected_bg)
+
 
 class OverlayStudioIntegrationTests(unittest.TestCase):
     """End-to-end GUI integration tests with live napari Viewer, Overlay Studio, and Immersive Mode."""
