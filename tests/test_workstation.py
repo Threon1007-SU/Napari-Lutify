@@ -19,8 +19,9 @@ import numpy as np
 import tifffile
 from napari import Viewer
 from napari.layers._source import layer_source
-from qtpy.QtCore import QPoint, Qt, QTimer
+from qtpy.QtCore import QPoint, QRect, Qt, QTimer
 from qtpy.QtTest import QTest
+from qtpy.QtWidgets import QApplication, QToolBar
 
 from napari_lutify._colocalization import (
     compute_colocalization, compute_colocalization_over_time, compute_costes_threshold,
@@ -1059,7 +1060,8 @@ class ReviewAcceptanceTests(unittest.TestCase):
 
     def test_3_responsive_toolbar_spec_widths_reflow_and_interactions(self):
         v = Viewer(show_welcome_screen=False)
-        v.window._qt_window.resize(1280, 860)
+        qt_win = v.window._qt_window
+        qt_win.resize(1280, 860)
         try:
             dock, b = v.window.add_plugin_dock_widget(PLUGIN_NAME)
             QTest.qWait(160)
@@ -1068,7 +1070,7 @@ class ReviewAcceptanceTests(unittest.TestCase):
             QTest.qWait(140)
             ov = b._measurements
 
-            # Exact 12-tool order
+            # Exact 12-tool single-column order inside independent left QToolBar
             expected_order = [
                 ov.select_button,
                 ov.tool_buttons['line'], ov.tool_buttons['lasso'], ov.tool_buttons['rectangle'],
@@ -1077,75 +1079,325 @@ class ReviewAcceptanceTests(unittest.TestCase):
                 ov.tool_buttons['brush'], ov.tool_buttons['eyedropper'],
             ]
             self.assertEqual(ov._ordered_tool_buttons, expected_order)
+            self.assertEqual(ov._toolbar_columns, 1)
+            self.assertIsNotNone(b._tools_bar)
+            self.assertIsNotNone(b._tools_scroll)
+            self.assertEqual(qt_win.toolBarArea(b._tools_bar), Qt.ToolBarArea.LeftToolBarArea)
+            self.assertEqual(b._tools_bar.orientation(), Qt.Orientation.Vertical)
+            self.assertFalse(b._tools_bar.isMovable())
+            self.assertFalse(b._tools_bar.isFloatable())
             self.assertIs(b.measurement_tools.layout().itemAt(0).widget(), ov.select_button)
+            self.assertEqual(
+                [b.measurement_tools.layout().itemAt(i).widget() for i in range(b.measurement_tools.layout().count())],
+                expected_order,
+            )
+            # No blank tool strip above file tree inside the left dock panel
+            self.assertFalse(b.isAncestorOf(b.measurement_tools))
+            top_bar_bottom = b._top_bar.mapTo(b, QPoint(0, b._top_bar.height())).y()
+            file_list_top = b.file_list.mapTo(b, QPoint(0, 0)).y()
+            self.assertLessEqual(file_list_top - top_bar_bottom, 16)
+            self.assertLess(b._tools_bar.mapToGlobal(QPoint(b._tools_bar.width(), 0)).x(),
+                            b.mapToGlobal(QPoint(0, 0)).x() + 8)
 
-            # Gear button in top bar with native QIcon (no text glyph)
+            # Dimensions: 32x32 square buttons, 18x18 icons, 4px margins & 4px spacing -> 40x436 content
+            self.assertEqual(b.measurement_tools.minimumSizeHint().width(), 40)
+            self.assertEqual(b.measurement_tools.minimumSizeHint().height(), 436)
+            self.assertEqual(b._tools_scroll.width(), 40)
+            for btn in expected_order:
+                self.assertEqual((btn.width(), btn.height()), (32, 32))
+                self.assertEqual((btn.iconSize().width(), btn.iconSize().height()), (18, 18))
+
+            # Gear button in top bar with native QIcon (no text glyph) and expanded menu
             self.assertEqual(ov.options.text(), '')
             self.assertEqual(ov.options.size().width(), 32)
             self.assertEqual(ov.options.size().height(), 32)
             self.assertFalse(ov.options.icon().isNull())
+            gear_texts = [a.text() for a in ov.menu.actions() if not a.isSeparator()]
+            self.assertIn('Overlay Studio…', gear_texts)
+            self.assertIn('Show Scale Bars', gear_texts)
 
-            # Angle hides corner badge; all other 11 tools have 14x14 corner badge
+            # Angle hides corner badge; all other 11 tools have 14x14 corner badge clear of icon center
             self.assertIsNone(ov.tool_buttons['angle'].corner_button)
             for btn in expected_order:
                 if btn is not ov.tool_buttons['angle']:
                     self.assertIsNotNone(btn.corner_button)
-                    self.assertEqual(btn.corner_button.size().width(), 14)
-                    self.assertEqual(btn.corner_button.size().height(), 14)
+                    self.assertEqual((btn.corner_button.width(), btn.corner_button.height()), (14, 14))
                     self.assertFalse(btn.corner_button.icon().isNull())
+                    self.assertFalse(btn.corner_button.geometry().contains(btn.rect().center()))
 
-            # Responsive widths check: 382, 310, 280, 236, 210
-            qt_win = v.window._qt_window
-            for width, exp_cols, exp_compact in (
-                (382, 6, False),
-                (310, 6, False),
-                (280, 6, True),
-                (236, 4, True),
-                (210, 4, True),
+            # Activate a tool + non-default subtool and verify dock resizes preserve single column & state
+            ov._choose_tool('line', 'profile')
+            self.assertEqual(ov.active_tool, 'profile')
+            self.assertEqual(ov.selected_tools['line'], 'profile')
+
+            viewport = b._tools_scroll.viewport()
+            for width, exp_compact in (
+                (382, False),
+                (310, False),
+                (280, True),
+                (236, True),
+                (210, True),
             ):
                 qt_win.resizeDocks([dock], [width], Qt.Orientation.Horizontal)
                 QTest.qWait(60)
                 self.assertAlmostEqual(b.width(), width, delta=8, msg=f'dock width={width}')
-                self.assertEqual(ov._toolbar_columns, exp_cols, f'width={width}')
+                self.assertEqual(ov._toolbar_columns, 1, f'width={width}')
                 self.assertEqual(b.appearance_icon_button.isVisible(), exp_compact, f'width={width}')
                 self.assertEqual(b.appearance.isVisible(), not exp_compact, f'width={width}')
                 self.assertEqual(b.appearance_icon_button.accessibleName(), 'Appearance')
+                self.assertEqual(ov._ordered_tool_buttons, expected_order)
                 self.assertIs(b.measurement_tools.layout().itemAt(0).widget(), ov.select_button)
-                # No horizontal overflow: rightmost button stays inside panel content rect
+                self.assertEqual(ov.active_tool, 'profile')
+                self.assertEqual(ov.selected_tools['line'], 'profile')
+                # Single-column alignment and zero horizontal clipping relative to scroll viewport
+                xs = {btn.mapTo(viewport, QPoint(0, 0)).x() for btn in expected_order}
+                self.assertEqual(len(xs), 1, f'non-single-column x positions at width={width}: {xs}')
+                ys = [btn.mapTo(viewport, QPoint(0, 0)).y() for btn in expected_order]
+                self.assertEqual(ys, sorted(ys))
+                self.assertEqual(len(set(ys)), 12)
                 for btn in expected_order:
-                    right_edge = btn.mapTo(b, QPoint(btn.width(), 0)).x()
-                    self.assertLessEqual(right_edge, b.width(), f'overflow at width={width}')
+                    left_edge = btn.mapTo(viewport, QPoint(0, 0)).x()
+                    right_edge = btn.mapTo(viewport, QPoint(btn.width(), 0)).x()
+                    self.assertGreaterEqual(left_edge, 0, f'left clip at width={width}')
+                    self.assertLessEqual(right_edge, viewport.width(), f'right clip at width={width}')
 
-            # Select independent + drawing tools mutually exclusive
+            # Constrained height: internal vertical scroll reserves scrollbar width, keeps single column & reachability
+            b._tools_scroll.setMaximumHeight(240)
+            QTest.qWait(80)
+            vsb = b._tools_scroll.verticalScrollBar()
+            self.assertTrue(vsb.isVisible())
+            self.assertGreater(vsb.maximum(), 0)
+            self.assertGreaterEqual(b._tools_scroll.width(), 40 + vsb.width())
+            self.assertGreaterEqual(viewport.width(), 40)
+            # Scroll to top -> Select visible; scroll to bottom -> Eyedropper reachable
+            vsb.setValue(0)
+            QTest.qWait(30)
+            self.assertTrue(viewport.rect().contains(ov.select_button.mapTo(viewport, ov.select_button.rect().center())))
+            vsb.setValue(vsb.maximum())
+            QTest.qWait(30)
+            eye = ov.tool_buttons['eyedropper']
+            eye_top = eye.mapTo(viewport, QPoint(0, 0)).y()
+            eye_bottom = eye.mapTo(viewport, QPoint(0, eye.height())).y()
+            self.assertGreaterEqual(eye_top, 0)
+            self.assertLessEqual(eye_bottom, viewport.height())
+            # Keyboard focus moving to off-screen button auto-scrolls it into view
+            vsb.setValue(0)
+            QTest.qWait(30)
+            eye.setFocus()
+            QTest.qWait(40)
+            self.assertGreater(vsb.value(), 0)
+            self.assertTrue(viewport.rect().contains(eye.mapTo(viewport, eye.rect().center())))
+            b._tools_scroll.setMaximumHeight(16777215)
+            QTest.qWait(80)
+            self.assertFalse(vsb.isVisible())
+            self.assertEqual(b._tools_scroll.width(), 40)
+
+            # Select independent + drawing tools mutually exclusive; clicking center activates tool directly
             qt_win.resizeDocks([dock], [382], Qt.Orientation.Horizontal)
             QTest.qWait(60)
-            QTest.mouseClick(ov.select_button, Qt.MouseButton.LeftButton)
-            QTest.mouseClick(ov.tool_buttons['line'], Qt.MouseButton.LeftButton)
+            ov._activate(None)
+            QTest.mouseClick(ov.select_button, Qt.MouseButton.LeftButton, pos=ov.select_button.rect().center())
+            QTest.mouseClick(ov.tool_buttons['line'], Qt.MouseButton.LeftButton, pos=ov.tool_buttons['line'].rect().center())
             self.assertTrue(ov.select_button.isChecked())
             self.assertTrue(ov.tool_buttons['line'].isChecked())
-            QTest.mouseClick(ov.tool_buttons['lasso'], Qt.MouseButton.LeftButton)
+            self.assertFalse(ov.tool_buttons['line'].menu().isVisible())
+            QTest.mouseClick(ov.tool_buttons['lasso'], Qt.MouseButton.LeftButton, pos=ov.tool_buttons['lasso'].rect().center())
             self.assertTrue(ov.select_button.isChecked())
             self.assertFalse(ov.tool_buttons['line'].isChecked())
             self.assertTrue(ov.tool_buttons['lasso'].isChecked())
 
-            # Long-press (350ms) opens popup menu and mouse release does NOT toggle main button!
+            # Subtool menus (Line & bottom Eyedropper): long-press (350ms), corner badge, Down key & placement
             line = ov.tool_buttons['line']
-            self.assertFalse(line.isChecked())
-            seen = []
-            QTimer.singleShot(420, lambda: (seen.append(line.menu().isVisible()), line.menu().close()))
-            QTest.mousePress(line, Qt.MouseButton.LeftButton)
-            QTest.qWait(480)
-            QTest.mouseRelease(line, Qt.MouseButton.LeftButton)
-            QTest.qWait(30)
-            self.assertEqual(seen, [True])
-            self.assertFalse(line.isChecked())
+            for btn in (line, eye):
+                self.assertFalse(btn.isChecked())
+                seen = []
+                QTimer.singleShot(420, lambda m=btn.menu(), s=seen: (s.append((m.isVisible(), m.pos())), m.close()))
+                QTest.mousePress(btn, Qt.MouseButton.LeftButton, pos=btn.rect().center())
+                QTest.qWait(480)
+                QTest.mouseRelease(btn, Qt.MouseButton.LeftButton, pos=btn.rect().center())
+                QTest.qWait(30)
+                self.assertEqual(len(seen), 1)
+                self.assertTrue(seen[0][0])
+                self.assertFalse(btn.isChecked())
 
-            # Down arrow key opens subtool menu
-            line.setFocus()
-            QTest.keyClick(line, Qt.Key.Key_Down)
+                # Corner badge click opens menu
+                QTest.mouseClick(btn.corner_button, Qt.MouseButton.LeftButton, pos=btn.corner_button.rect().center())
+                QTest.qWait(40)
+                self.assertTrue(btn.menu().isVisible())
+                btn.menu().close()
+
+                # Down arrow key opens subtool menu on right side (top-aligned unless clamped)
+                btn.setFocus()
+                QTest.keyClick(btn, Qt.Key.Key_Down)
+                QTest.qWait(40)
+                self.assertTrue(btn.menu().isVisible())
+                btn.menu().close()
+
+            # Screen-edge positioning logic: default right, bottom clamp, right overflow flips left, multi-monitor
+            class _FakeScreen:
+                def __init__(self, rect):
+                    self._rect = rect
+                def availableGeometry(self):
+                    return self._rect
+
+            menu_sz = eye.menu().sizeHint()
+            g_tl = eye.mapToGlobal(QPoint(0, 0))
+            g_tr = eye.mapToGlobal(QPoint(eye.width(), 0))
+            with patch.object(QApplication, 'screenAt', return_value=_FakeScreen(QRect(g_tl.x() - 100, g_tl.y() - 100, 1200, 900))):
+                p_def = eye._subtool_menu_position(eye.menu())
+                self.assertEqual(p_def.x(), g_tr.x() + 2)
+                self.assertEqual(p_def.y(), g_tl.y())
+            with patch.object(QApplication, 'screenAt', return_value=_FakeScreen(QRect(g_tl.x() - 100, g_tl.y() - 400, 1200, 420))):
+                p_bot = eye._subtool_menu_position(eye.menu())
+                self.assertLessEqual(p_bot.y() + menu_sz.height(), g_tl.y() - 400 + 420)
+                self.assertLess(p_bot.y(), g_tl.y())
+            with patch.object(QApplication, 'screenAt', return_value=_FakeScreen(QRect(g_tl.x() - 400, g_tl.y() - 100, 440, 900))):
+                p_left = eye._subtool_menu_position(eye.menu())
+                self.assertLessEqual(p_left.x() + menu_sz.width(), g_tl.x())
+
+            # Theme switching preserves tool selection & icons across Light / Dark
+            for theme_name in ('lutify-windows-light', 'lutify-windows-dark'):
+                v.theme = theme_name
+                QTest.qWait(60)
+                self.assertTrue(ov.select_button.isChecked())
+                self.assertTrue(ov.tool_buttons['lasso'].isChecked())
+                self.assertEqual(ov.selected_tools['line'], 'profile')
+                for btn in expected_order:
+                    self.assertFalse(btn.icon().isNull())
+                    self.assertIn(':enabled:hover', btn.styleSheet())
+                    self.assertIn(':checked', btn.styleSheet())
+
+            # Lifecycle: immersive mode hides/restores original visibility, Restore napari + 2 restarts stay single & clean
+            b.set_immersive_mode(True)
+            QTest.qWait(50)
+            self.assertFalse(b._tools_bar.isVisible())
+            b.set_immersive_mode(False)
+            QTest.qWait(50)
+            self.assertTrue(b._tools_bar.isVisible())
+            b._tools_bar.hide()
+            b.set_immersive_mode(True)
+            b.set_immersive_mode(False)
             QTest.qWait(40)
-            self.assertTrue(line.menu().isVisible())
-            line.menu().close()
+            self.assertFalse(b._tools_bar.isVisible())
+            b._tools_bar.show()
+
+            for _ in range(2):
+                b._close_browser()
+                QTest.qWait(100)
+                self.assertIsNone(b._tools_bar)
+                self.assertEqual(len(qt_win.findChildren(QToolBar, 'napariLutifyToolbar')), 0)
+                dock.show()
+                QTest.qWait(180)
+                self.assertTrue(b._running)
+                bars = qt_win.findChildren(QToolBar, 'napariLutifyToolbar')
+                self.assertEqual(len(bars), 1)
+                self.assertIs(bars[0], b._tools_bar)
+                self.assertTrue(b._tools_bar.isVisible())
+                self.assertEqual(b._settings_host.layout().count(), 1)
+                # Single click triggers exactly once after restart
+                clicks = []
+                line_btn = b._measurements.tool_buttons['line']
+                line_btn.clicked.connect(lambda checked: clicks.append(checked))
+                QTest.mouseClick(line_btn, Qt.MouseButton.LeftButton, pos=line_btn.rect().center())
+                QTest.qWait(40)
+                self.assertEqual(clicks, [True])
+                self.assertEqual(b._measurements.active_tool, 'ruler')
+        finally:
+            v.close()
+            QTest.qWait(60)
+
+    def test_4_zstack_3d_view_and_timeseries_file_switching(self):
+        v = Viewer(show_welcome_screen=False)
+        v.window._qt_window.resize(1100, 760)
+        try:
+            _, b = v.window.add_plugin_dock_widget(PLUGIN_NAME)
+            QTest.qWait(160)
+
+            # 1) Calibrated ZYX stack (5 Z slices, XY=0.10 um, Z=0.50 um)
+            zyx_path = self.tmp_dir / 'stack_zyx.ome.tif'
+            zyx = np.zeros((5, 32, 32), dtype=np.uint16)
+            zyx[1, 10:14, 10:14] = 900
+            zyx[4, 20:24, 20:24] = 1200
+            tifffile.imwrite(
+                zyx_path, zyx, ome=True, photometric='minisblack',
+                metadata={
+                    'axes': 'ZYX', 'PhysicalSizeX': 0.10, 'PhysicalSizeY': 0.10, 'PhysicalSizeZ': 0.50,
+                    'PhysicalSizeXUnit': 'µm', 'PhysicalSizeYUnit': 'µm', 'PhysicalSizeZUnit': 'µm',
+                },
+            )
+            # 2) Calibrated TCZYX stack (3 T, 2 C, 4 Z)
+            tczyx_path = self.tmp_dir / 'stack_tczyx.ome.tif'
+            tczyx = np.zeros((3, 2, 4, 32, 32), dtype=np.uint16)
+            for t in range(3):
+                for z in range(4):
+                    tczyx[t, 0, z, 8 + t * 2:14 + t * 2, 8 + z * 2:14 + z * 2] = 600 + 100 * t + 50 * z
+                    tczyx[t, 1, z, 16:22, 16:22] = 400 + 80 * z
+            tifffile.imwrite(
+                tczyx_path, tczyx, ome=True, photometric='minisblack',
+                metadata={
+                    'axes': 'TCZYX', 'PhysicalSizeX': 0.10, 'PhysicalSizeY': 0.10, 'PhysicalSizeZ': 0.50,
+                    'TimeIncrement': 1.0, 'TimeIncrementUnit': 's',
+                    'Channel': {'Name': ['488', '561']},
+                },
+            )
+            # 3) Counter-example TCYX (no Z depth)
+            tcyx_path = self.tmp_dir / 'stack_tcyx.ome.tif'
+            tcyx = np.full((3, 2, 32, 32), 200, dtype=np.uint16)
+            tifffile.imwrite(
+                tcyx_path, tcyx, ome=True, photometric='minisblack',
+                metadata={'axes': 'TCYX', 'PhysicalSizeX': 0.10, 'PhysicalSizeY': 0.10,
+                          'Channel': {'Name': ['488', '561']}},
+            )
+
+            b.open_paths([str(zyx_path), str(tczyx_path), str(tcyx_path)])
+            QTest.qWait(180)
+            groups = {g.name: k for k, g in b._groups.items()}
+
+            # Verify ZYX calibration & 2D <-> 3D camera toggle
+            b._activate(groups['stack_zyx.ome.tif'], 0)
+            QTest.qWait(100)
+            props_z = extract_image_properties(b._scene.images)
+            self.assertEqual(props_z['z_slices']['value'], 5)
+            self.assertAlmostEqual(props_z['pixel_size_x_um']['value'], 0.10, places=4)
+            self.assertAlmostEqual(props_z['z_step_um']['value'], 0.50, places=4)
+            v.dims.ndisplay = 3
+            QTest.qWait(80)
+            self.assertEqual(v.dims.ndisplay, 3)
+            self.assertFalse(b._montage.root.visible)
+            v.dims.ndisplay = 2
+            QTest.qWait(80)
+            self.assertEqual(v.dims.ndisplay, 2)
+            self.assertTrue(b._measurements.tool_buttons['line'].isEnabled())
+
+            # Verify TCZYX: T independent of Z in 3D, file switch preserves ndisplay & T step
+            b._activate(groups['stack_tczyx.ome.tif'], 0)
+            QTest.qWait(100)
+            props_tz = extract_image_properties(b._scene.images)
+            self.assertEqual(props_tz['z_slices']['value'], 4)
+            self.assertEqual(props_tz['frames']['value'], 3)
+            v.dims.ndisplay = 3
+            v.dims.set_current_step(0, 2)
+            QTest.qWait(80)
+            self.assertEqual(v.dims.ndisplay, 3)
+            self.assertEqual(v.dims.current_step[0], 2)
+            self.assertFalse(b._montage.root.visible)
+
+            # Switch to TCYX counter-example (z_slices == 1) then back to TCZYX
+            b._activate(groups['stack_tcyx.ome.tif'], 0)
+            QTest.qWait(100)
+            props_no_z = extract_image_properties(b._scene.images)
+            self.assertEqual(props_no_z['z_slices']['value'], 1)
+            self.assertEqual(v.dims.ndisplay, 2)
+
+            b._activate(groups['stack_tczyx.ome.tif'], 0)
+            QTest.qWait(120)
+            self.assertEqual(v.dims.ndisplay, 3)
+            self.assertEqual(v.dims.current_step[0], 2)
+            v.dims.ndisplay = 2
+            QTest.qWait(140)
+            self.assertEqual(v.dims.ndisplay, 2)
+            self.assertTrue(b._montage.root.visible)
+            self.assertTrue(b._measurements.tool_buttons['line'].isEnabled())
         finally:
             v.close()
             QTest.qWait(60)

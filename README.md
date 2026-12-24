@@ -22,25 +22,25 @@
 **Napari-Lutify** transforms [napari](https://napari.org/) into an end-to-end fluorescence microscopy workstation designed for life science researchers. Built around native Nikon `.nd2` and OME-TIFF multichannel workflows, it keeps the main viewport clean and focused on your microscopy images while surfacing advanced quantitative analysis, publication styling, and batch automation on demand.
 
 ```text
-┌──────────────────────────────────────────────────────────────────────┐
-│ File  Edit  View  Layers  Project  Process  Analyze  Export  Plugins │
-├──────────────────┬───────────────────────────────────────────────────┤
-│ Layer Controls   │  Merge              │  488                        │
-│  ⌄ 488           │                     │                             │
-│    Histogram     │    Fluorescence     │     Channel View            │
-│    Opacity/Gamma │    Montage Canvas   │                             │
-│    Colormap      │             10 µm   │             10 µm           │
-│                  │          ━━━━━━━━   │          ━━━━━━━━           │
-├──────────────────┼───────────────────────────────────────────────────┤
-│ Open Images…  ⚙  │  All   488   561   405   Compare  Magnifier  Fit  │
-│ 6×2 Tool Grid    ├───────────────────────────────────────────────────┤
-│ Files Hierarchy  │  T  ▶ ━━━━━━━━●━━━━━━━━━━━━  120 / 600            │
-│ ▸ ROI Manager    ├───────────────────────────────────────────────────┤
-│ ▸ Results        │  Expandable Analysis Panel (Time Trace / Peaks)   │
-│ ▸ History        │  Floating / Dockable Overlay Studio (Right)       │
-├──────────────────┴───────────────────────────────────────────────────┤
-│ X: 125.4 µm   Y: 81.2 µm   488: 1,240   561: 852         Zoom: 150%  │
-└──────────────────────────────────────────────────────────────────────┘
+┌───────────────────────────────────────────────────────────────────────────┐
+│ File  Edit  View  Layers  Project  Process  Analyze  Export  Plugins      │
+├───────┬──────────────────┬────────────────────────────────────────────────┤
+│ Tools │ Layer Controls   │  Merge              │  488                     │
+│  Sel  │  ⌄ 488           │                     │                          │
+│  Lin  │    Histogram     │    Fluorescence     │     Channel View         │
+│  Las  │    Opacity/Gamma │    Montage Canvas   │                          │
+│  Rec  │    Colormap      │             10 µm   │             10 µm        │
+│  Ell  │                  │          ━━━━━━━━   │          ━━━━━━━━        │
+│  Wnd  ├──────────────────┼────────────────────────────────────────────────┤
+│  Crp  │ Open Images…  ⚙  │  All   488   561   405  Compare Magnifier  Fit │
+│  Ang  │ Files Hierarchy  ├────────────────────────────────────────────────┤
+│  Cnt  │ ▸ Series         │  T / Z ▶ ━━━━━━━━●━━━━━━━━━━━━  120 / 600      │
+│  Txt  │ ▸ ROI Manager    ├────────────────────────────────────────────────┤
+│  Bsh  │ ▸ Results        │  Expandable Analysis Panel (Time Trace / Peaks)│
+│  Eye  │ ▸ History        │  Floating / Dockable Overlay Studio (Right)    │
+├───────┴──────────────────┴────────────────────────────────────────────────┤
+│ X: 125.4 µm   Y: 81.2 µm   488: 1,240   561: 852              Zoom: 150% │
+└───────────────────────────────────────────────────────────────────────────┘
 ```
 
 ---
@@ -55,7 +55,7 @@ A unified canvas annotation engine shared across live browsing, multichannel til
 - **Auto & Fixed Length**: Automatic 1-2-5 sequence targeting balanced visual proportions, or exact **Fixed Length** (`nm`, `µm`, `mm`, `cm`, `px`) strictly locked to real physical calibration.
 - **Smart Color System**: `White`, `Black`, `Auto Contrast` (local luminance sampling with hysteresis anti-flicker + `Lock Color`), `Channel Color`, and `Custom` — fully independent of Windows / napari Light or Dark UI themes.
 - **Multi-Panel Visibility & Free Positioning**: Choose `All Panels`, `Merge Only`, `Channel Panels Only`, `Selected Panels`, or `None`; position via the **9-grid locator** or unlock / `Alt + Drag` directly on the canvas with magnetic edge & center snap guides.
-- **Three Non-Intrusive Entry Points** (preserving the compact 6×2 toolbar):
+- **Three Non-Intrusive Entry Points** (preserving the compact vertical toolbar):
   1. **Double-click** any scale bar on the canvas → opens `Overlay Studio` focused on `Scale Bar`.
   2. **Right-click** any scale bar → dedicated quick menu (`Style`, `Position`, `Color`, `Length`, toggles, `Save as Default`, `Reset`, `Hide`).
   3. **Top-bar Gear (`⚙`)** → expanded `View & Measurement Settings` menu (also available via `View / Analyze → Overlay Studio…`).
@@ -73,8 +73,8 @@ A unified canvas annotation engine shared across live browsing, multichannel til
 - **Image Properties & Channel Mapping**: Right-click any file → **Properties** to inspect auto-extracted metadata (dimensions, bit depth, pixel size, Z step, time interval, frames, objective, exposure, laser power, acquisition date) with provenance tracking, manually fill missing calibration, or reassign misdetected channels (e.g., `488` read as `405`).
 - **Upgraded File Hierarchy & Lutify Design System**: 2 px left color stripes on child layers, subtle hierarchy connectors, native lock SVG indicators, unsaved status dots, hover tooltips with full path + live thumbnail preview, top loading progress bar, and unified Dark/Light/Follow System themes.
 
-### 3. Illustrator-Style 6×2 Responsive Toolbar
-Click any icon to activate; **long-press**, click the corner indicator, or press `↓` to expand subtools (automatically reflows between `6×2` and `4×3` on narrow docks):
+### 3. Illustrator-Style Vertical Toolbar
+Click any icon on the far-left single-column vertical toolbar to activate; **long-press**, click the corner indicator, or press `↓` to expand subtools to the right (scrolls vertically within the bar when window height is constrained):
 
 | Tool | Subtools |
 |---|---|
@@ -83,12 +83,12 @@ Click any icon to activate; **long-press**, click the corner indicator, or press
 | **Lasso** | Area, Area Mean Intensity, Perimeter & Mean, Integrated Density |
 | **Rectangle** | Rectangle, Square, Fixed-Size Rectangle |
 | **Ellipse** | Ellipse, Circle, Fixed-Radius Circle |
-| **Brush** | Paint, Eraser, Flood Fill (on Labels) |
 | **Magic Wand** | Similar-Intensity Flood, Connected Region → editable contour & ROI |
 | **Crop** | Single Crop, Batch Crop (lazy Dask-aware slicing across open files) |
 | **Angle** | 3-Point Angle Measurement |
 | **Counter** | Manual Counter, Multi-Category Numbered Counter |
 | **Text** | Text Label, Arrow Annotation, Auto-Numbered Callout |
+| **Brush** | Paint, Eraser, Flood Fill (on Labels) |
 | **Eyedropper** | Pixel Intensity, Local 5×5 Mean Intensity |
 
 ### 4. ROI Manager & Quantitative Measurements
@@ -120,7 +120,7 @@ Unified parameter dialog (`Source`, spatial units `µm / px`, `Current Frame / E
 - Interactive 2D intensity scatter plot / cytofluorogram (Linear/Log) with **bidirectional brushing** (select points on the scatter plot to highlight pixels on the image, or select an ROI on the image to highlight points on the plot), plus colocalization mask export and time-course curves.
 
 ### 9. Publication Figure & Synced Video Export (`Export` Menu)
-- **Figure Composer (`Match Viewer`)**: Custom channel order, Merge placement, grid rows/columns/spacing, black/white background, panel letters (`A, B, C`), pinned magnifier insets, vector ROIs, and full **Overlay Studio parity**. Exports **PNG**, **TIFF**, and **PDF / SVG** (full-resolution raster images paired with Adobe Illustrator-editable vector text, scale bars, and contours).
+- **Figure Composer (`Match Viewer`)**: Custom channel order, Merge placement, per-panel editable top-left labels & colors, non-destructive per-channel pseudocolor (LUT / custom color) overrides with optional grayscale single panels + colored Merge, grid rows/columns/spacing, black/white background, panel letters (`A, B, C`), pinned magnifier insets, vector ROIs, and full **Overlay Studio parity**. Exports **PNG**, **TIFF**, and **PDF / SVG** (full-resolution raster images paired with Adobe Illustrator-editable vector text, scale bars, and contours).
 - **Calibrated Raw OME-TIFF**: Streaming plane-by-plane export preserving multidimensional axes, calibration metadata, and untouched raw pixel intensities (zero burned-in overlays).
 - **High-Speed Pixel-Exact Video Export (`MP4` / `MKV` / `GIF`)**: Defaults to **`Original (1:1)`** native pixel resolution with zero hidden downscaling, precomputed LUTs, persistent ND2 multi-channel reading, offscreen `QPainter` cached overlays, and a bounded background pipeline with `Auto` **NVIDIA NVENC** hardware encoding and transparent **CPU (`libx264`)** fallback. Supports **`High Quality`**, **`Fast Preview (50%)`**, **`Publication 4:4:4`** (sharp red/green fine structures), **`Lossless RGB (FFV1 MKV)`**, **`Full Image` / `Current View` / `Selected Region`** cropping, `Fit` / `100%` / `200%` live preview, **`Test Export`** side-by-side Original vs. Encoded PSNR/SSIM inspection, **`Full` / `Progressive`** synced fluorescence curves with experimental events, and **Batch Video Export** across multiple open files.
 

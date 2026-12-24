@@ -868,10 +868,12 @@ class BrowserTests(unittest.TestCase):
     def test_line_and_lasso_measure_current_raw_channels(self):
         viewer, browser = self.viewer, self.browser
         overlay = browser._measurements
+        select = overlay.select_button
         line = overlay.tool_buttons['line']
         lasso = overlay.tool_buttons['lasso']
-        self.assertLess(browser.appearance.mapTo(browser, QPoint()).y(), line.mapTo(browser, QPoint()).y())
-        self.assertLess(lasso.mapTo(browser, QPoint()).y(), browser.file_list.mapTo(browser, QPoint()).y())
+        self.assertLess(select.mapToGlobal(QPoint()).y(), line.mapToGlobal(QPoint()).y())
+        self.assertLess(line.mapToGlobal(QPoint()).y(), lasso.mapToGlobal(QPoint()).y())
+        self.assertLess(line.mapToGlobal(QPoint(line.width(), 0)).x(), browser.file_list.mapToGlobal(QPoint()).x())
         self.assertFalse(line.icon().isNull())
         self.assertFalse(lasso.icon().isNull())
         rows, columns = np.indices((80, 100))

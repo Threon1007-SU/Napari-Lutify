@@ -16,8 +16,8 @@ from qtpy.QtCore import QEvent, QObject, QPoint, QPointF, QSize, Qt, QTimer, Sig
 from qtpy.QtGui import QColor, QPainterPath, QPolygonF
 from qtpy.QtWidgets import (
     QAbstractButton, QApplication, QColorDialog, QComboBox, QDialog, QDialogButtonBox,
-    QDoubleSpinBox, QFormLayout, QGridLayout, QHBoxLayout, QInputDialog, QMenu, QSizePolicy,
-    QSpinBox, QToolButton, QToolTip, QWidget,
+    QDoubleSpinBox, QFormLayout, QInputDialog, QMenu, QScrollArea, QSizePolicy,
+    QSpinBox, QToolButton, QToolTip, QVBoxLayout, QWidget,
 )
 from skimage.measure import find_contours
 from skimage.segmentation import flood
@@ -116,9 +116,10 @@ _TOOLBAR_ORDER = (
 )
 _LONG_PRESS_MS = 350
 _CORNER_HIT_SIZE = 14
-_TOOL_BUTTON_HEIGHT = 32
+_TOOL_BUTTON_SIZE = 32
 _TOOL_ICON_SIZE = 18
-_GRID_REFLOW_WIDTH = 237
+_TOOLBAR_SPACING = 4
+_TOOLBAR_MARGIN = 4
 
 
 class _CornerBadgeButton(QToolButton):
@@ -150,7 +151,7 @@ class _CornerBadgeButton(QToolButton):
 
 
 class _SubtoolButton(QToolButton):
-    """Uniform 32px-tall toolbar button with 350ms long-press, corner badge, and Down-key menu.
+    """Uniform 32x32 square toolbar button with 350ms long-press, corner badge, and Down-key menu.
 
     Uses only native Qt painting and QPixmap icons (no Python paintEvent override).
     """
@@ -164,9 +165,8 @@ class _SubtoolButton(QToolButton):
 
         self.setAccessibleName(label)
         self.setCheckable(True)
-        self.setFixedHeight(_TOOL_BUTTON_HEIGHT)
-        self.setMinimumWidth(0)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setFixedSize(_TOOL_BUTTON_SIZE, _TOOL_BUTTON_SIZE)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.setIconSize(QSize(_TOOL_ICON_SIZE, _TOOL_ICON_SIZE))
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -179,7 +179,24 @@ class _SubtoolButton(QToolButton):
         self.corner_button: _CornerBadgeButton | None = (
             _CornerBadgeButton(self, label) if self._has_subtools else None
         )
+        self._position_corner_button()
         self.toggled.connect(self._sync_corner_icon)
+
+    def _position_corner_button(self):
+        if self.corner_button is not None:
+            self.corner_button.move(
+                max(0, self.width() - _CORNER_HIT_SIZE),
+                max(0, self.height() - _CORNER_HIT_SIZE),
+            )
+            self.corner_button.raise_()
+
+    def _ensure_visible_in_scroll_area(self):
+        parent = self.parentWidget()
+        while parent is not None:
+            if isinstance(parent, QScrollArea):
+                parent.ensureWidgetVisible(self, 0, _TOOLBAR_MARGIN)
+                break
+            parent = parent.parentWidget()
 
     def set_corner_icons(self, normal_icon, checked_icon):
         self._corner_normal_icon = normal_icon
@@ -193,6 +210,36 @@ class _SubtoolButton(QToolButton):
         if icon is not None:
             self.corner_button.setIcon(icon)
 
+    def _subtool_menu_position(self, menu: QMenu) -> QPoint:
+        """Position submenu to the right (top-aligned), clamping vertically and flipping left if needed."""
+        menu.ensurePolished()
+        size = menu.sizeHint()
+        menu_w = max(0, size.width())
+        menu_h = max(0, size.height())
+        top_left = self.mapToGlobal(QPoint(0, 0))
+        top_right = self.mapToGlobal(QPoint(self.width(), 0))
+        center = self.mapToGlobal(self.rect().center())
+        screen = QApplication.screenAt(center)
+        if screen is None:
+            win = self.window()
+            screen = win.screen() if win is not None and hasattr(win, 'screen') else QApplication.primaryScreen()
+        gap = 2
+        x = top_right.x() + gap
+        y = top_left.y()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            avail_right = avail.left() + avail.width()
+            avail_bottom = avail.top() + avail.height()
+            if x + menu_w > avail_right:
+                left_x = top_left.x() - menu_w - gap
+                x = max(avail.left(), min(left_x, avail_right - menu_w))
+            else:
+                x = max(avail.left(), x)
+            if y + menu_h > avail_bottom:
+                y = avail_bottom - menu_h
+            y = max(avail.top(), y)
+        return QPoint(int(x), int(y))
+
     def _open_subtool_menu(self, *, toggle_if_open: bool = False):
         menu = self.menu()
         if menu is None or not self.isEnabled():
@@ -200,7 +247,8 @@ class _SubtoolButton(QToolButton):
         if toggle_if_open and menu.isVisible():
             menu.close()
             return
-        menu.popup(self.mapToGlobal(QPoint(0, self.height() + 2)))
+        self._ensure_visible_in_scroll_area()
+        menu.popup(self._subtool_menu_position(menu))
 
     def _on_long_press(self):
         if self.isEnabled() and self.isDown() and self._has_subtools and self.menu() is not None:
@@ -210,12 +258,11 @@ class _SubtoolButton(QToolButton):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if self.corner_button is not None:
-            self.corner_button.move(
-                max(0, self.width() - _CORNER_HIT_SIZE),
-                max(0, self.height() - _CORNER_HIT_SIZE),
-            )
-            self.corner_button.raise_()
+        self._position_corner_button()
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        self._ensure_visible_in_scroll_area()
 
     def changeEvent(self, event):
         super().changeEvent(event)
@@ -692,17 +739,20 @@ class MeasurementOverlay(QObject):
         self._toolbar_widgets = []
         self._toolbar = toolbar
         self._settings_host = settings_host
-        self._toolbar_columns = 6
+        self._toolbar_columns = 1
 
-        # Rebuild toolbar into a responsive 6x2 / 4x3 equal-width QGridLayout
+        # Configure the vertical single-column layout once on the toolbar container,
         # keeping select_button strictly at layout().itemAt(0).
-        old_layout = toolbar.layout()
-        if old_layout is not None:
-            QWidget().setLayout(old_layout)
-        self._toolbar_grid = QGridLayout(toolbar)
-        self._toolbar_grid.setContentsMargins(0, 0, 0, 0)
-        self._toolbar_grid.setHorizontalSpacing(4)
-        self._toolbar_grid.setVerticalSpacing(4)
+        existing_layout = toolbar.layout()
+        if existing_layout is None:
+            self._toolbar_layout = QVBoxLayout(toolbar)
+        else:
+            self._toolbar_layout = existing_layout
+        self._toolbar_layout.setContentsMargins(
+            _TOOLBAR_MARGIN, _TOOLBAR_MARGIN, _TOOLBAR_MARGIN, _TOOLBAR_MARGIN
+        )
+        self._toolbar_layout.setSpacing(_TOOLBAR_SPACING)
+        self._toolbar_layout.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
 
         # Item 0: Select button (with 350ms long-press, corner badge, and Down-key menu)
         self.select_button = _SubtoolButton('Select', has_subtools=True, parent=toolbar)
@@ -751,13 +801,13 @@ class MeasurementOverlay(QObject):
             self.select_button if key == 'select' else self.tool_buttons[key]
             for key in _TOOLBAR_ORDER
         ]
-        self.set_toolbar_columns(6)
+        self.set_toolbar_columns(1)
 
         # Measurement Settings gear button (32x32 native SVG icon, moved to top bar)
         gear_parent = settings_host if settings_host is not None else toolbar
         self.options = QToolButton(gear_parent)
         self.options.setObjectName('lutifyMeasurementSettings')
-        self.options.setFixedSize(_TOOL_BUTTON_HEIGHT, _TOOL_BUTTON_HEIGHT)
+        self.options.setFixedSize(_TOOL_BUTTON_SIZE, _TOOL_BUTTON_SIZE)
         self.options.setIconSize(QSize(_TOOL_ICON_SIZE, _TOOL_ICON_SIZE))
         self.options.setToolTip('View & Measurement Settings')
         self.options.setAccessibleName('Measurement Settings')
@@ -817,23 +867,24 @@ class MeasurementOverlay(QObject):
         self.canvas.native.installEventFilter(self)
         self._draw()
 
-    def set_toolbar_columns(self, cols: int):
-        """Lay out the 12 tool buttons in equal-width 6x2 or 4x3 grid order."""
-        cols = 4 if cols <= 4 else 6
-        grid = self._toolbar_grid
-        while grid.count():
-            grid.takeAt(0)
-        for c in range(6):
-            grid.setColumnStretch(c, 1 if c < cols else 0)
-        for idx, btn in enumerate(self._ordered_tool_buttons):
-            grid.addWidget(btn, idx // cols, idx % cols)
-        self._toolbar_columns = cols
+    def set_toolbar_columns(self, cols: int = 1):
+        """Lay out the 12 tool buttons in a single top-aligned vertical column."""
+        layout = self._toolbar_layout
+        current = [
+            layout.itemAt(i).widget()
+            for i in range(layout.count())
+            if layout.itemAt(i) is not None
+        ]
+        if current != self._ordered_tool_buttons:
+            while layout.count():
+                layout.takeAt(0)
+            for btn in self._ordered_tool_buttons:
+                layout.addWidget(btn)
+        self._toolbar_columns = 1
 
-    def reflow_toolbar(self, panel_width: int):
-        """Reflow between 6x2 (>= 237 px) and 4x3 (< 237 px) preserving exact tool order."""
-        desired = 4 if int(panel_width) < _GRID_REFLOW_WIDTH else 6
-        if desired != self._toolbar_columns:
-            self.set_toolbar_columns(desired)
+    def reflow_toolbar(self, panel_width: int = 0):
+        """Keep the vertical toolbar strictly single-column regardless of panel width."""
+        self._toolbar_columns = 1
 
     def set_roi_overlays(self, overlays: list[tuple[list[np.ndarray], str, str, bool]]):
         """Update ROI Manager contours rendered on the canvas.
@@ -1075,6 +1126,8 @@ class MeasurementOverlay(QObject):
             self.selected_trace = None
         if not self.tiles:
             self._activate(None)
+        elif self._menu_alive:
+            self._sync_menu()
         self.schedule()
 
     def _cancel_pending(self):
@@ -2585,8 +2638,11 @@ class MeasurementOverlay(QObject):
         self._set_marks(self.handles, data)
 
     def close(self):
+        if self._closed:
+            return
         self._closed = True
         self._activate(None)
+        self.blockSignals(True)
         self._stop_updates()
         self._hover_dwell_timer.stop()
         try:
@@ -2613,10 +2669,21 @@ class MeasurementOverlay(QObject):
                 pass
             self.hud = None
         self.root.parent = None
-        for widget in self._toolbar_widgets:
+        widgets = list(self._toolbar_widgets)
+        self._toolbar_widgets.clear()
+        for widget in widgets:
             try:
+                if hasattr(widget, '_press_timer'):
+                    widget._press_timer.stop()
+                if hasattr(widget, 'menu') and widget.menu() is not None:
+                    widget.menu().close()
                 widget.hide()
+                widget.setParent(None)
                 widget.deleteLater()
             except RuntimeError:
                 pass
-        self.deleteLater()
+        try:
+            self.setParent(None)
+            self.deleteLater()
+        except RuntimeError:
+            pass

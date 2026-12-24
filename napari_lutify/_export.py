@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, replace
+import hashlib
 import io
 import itertools
 import math
@@ -17,19 +19,21 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
 from matplotlib.patches import FancyBboxPatch, Polygon as MplPolygon, Rectangle as MplRect
-from qtpy.QtCore import Qt
-from qtpy.QtGui import QImage, QPixmap
+from napari.utils.colormaps import AVAILABLE_COLORMAPS, Colormap, ensure_colormap
+from qtpy.QtCore import QSize, Qt, QTimer
+from qtpy.QtGui import QColor, QIcon, QImage, QPixmap
 from qtpy.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout,
-    QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMessageBox, QProgressDialog,
-    QPushButton, QSpinBox, QVBoxLayout, QWidget,
+    QAbstractItemView, QCheckBox, QColorDialog, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
+    QFormLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QProgressDialog,
+    QPushButton, QScrollArea, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from ._display_tools import (
     _axis_index, _format_um, _layer_pixel_size_um, _nice_scale_bar_um,
-    extract_2d_plane, render_channels_rgb,
+    composite_channel_contributions, extract_2d_plane, map_single_channel_float,
+    render_channels_rgb, snapshot_channel_lut_spec,
 )
-from ._lut_controls import channel_presentation
+from ._lut_controls import channel_presentation, channel_presentations
 from ._overlay_style import (
     ChannelLabelStyle,
     FrameCounterStyle,
@@ -566,14 +570,24 @@ def draw_channel_label_matplotlib(
     *,
     bg_color: str = '#000000',
     panel_logical_w: float = 320.0,
+    override_text: str | None = None,
+    override_color: str | None = None,
+    has_panel_letter: bool = False,
 ):
     """Render a channel label inside or above a Matplotlib panel matching Overlay Studio."""
     if not cstyle.visible:
         return
-    base_name = cstyle.merge_text if raw_name == 'Merge' else raw_name
-    display_name = cstyle.custom_names.get(raw_name, base_name)
+    if override_text is not None:
+        display_name = str(override_text)
+        if not display_name:
+            return
+    else:
+        base_name = cstyle.merge_text if raw_name == 'Merge' else raw_name
+        display_name = cstyle.custom_names.get(raw_name, base_name)
     is_dark_bg = str(bg_color).lower() in ('#000000', 'black')
-    if cstyle.use_channel_color:
+    if override_color:
+        color = str(override_color)
+    elif cstyle.use_channel_color:
         if raw_name == 'Merge':
             color = cstyle.merge_color if (cstyle.placement == 'inside' or is_dark_bg) else '#111111'
         else:
@@ -587,7 +601,7 @@ def draw_channel_label_matplotlib(
 
     if cstyle.placement == 'outside':
         ha = 'left' if 'left' in cstyle.position else ('right' if 'right' in cstyle.position else 'center')
-        x_ax = 0.0 if ha == 'left' else (1.0 if ha == 'right' else 0.5)
+        x_ax = (0.09 if has_panel_letter else 0.0) if ha == 'left' else (1.0 if ha == 'right' else 0.5)
         ax.text(
             x_ax, 1.02, display_name,
             transform=ax.transAxes,
@@ -675,6 +689,152 @@ def draw_text_badge_matplotlib(
 # Publication Figure Composition (Vector Text/Annotations + Full-Res Raster)
 # ---------------------------------------------------------------------------
 
+_PREFERRED_EXPORT_COLORMAPS = (
+    'green', 'red', 'blue', 'cyan', 'magenta', 'yellow', 'gray', 'gray_r',
+    'fire', 'viridis', 'magma', 'inferno', 'plasma', 'turbo', 'ice', 'HiLo',
+    'bop blue', 'bop orange', 'bop purple', 'I Forest', 'I Orange', 'I Purple',
+    'I Blue', 'I Bordeaux', 'hsv', 'twilight', 'twilight_shifted', 'gist_earth', 'PiYG',
+)
+
+_EXPORT_LABEL_POSITIONS = (
+    ('Top-Left (Inside)', ('inside', 'top_left')),
+    ('Top-Right (Inside)', ('inside', 'top_right')),
+    ('Bottom-Left (Inside)', ('inside', 'bottom_left')),
+    ('Bottom-Right (Inside)', ('inside', 'bottom_right')),
+    ('Above Panel (Outside)', ('outside', 'top_left')),
+)
+
+
+def _ordered_export_colormaps() -> list[str]:
+    names = [name for name in _PREFERRED_EXPORT_COLORMAPS if name in AVAILABLE_COLORMAPS]
+    seen = set(names)
+    for name in sorted(AVAILABLE_COLORMAPS):
+        if name not in seen and name != 'nan':
+            names.append(name)
+            seen.add(name)
+    return names
+
+
+def _resolve_export_colormap(cmap_or_name) -> Colormap:
+    if isinstance(cmap_or_name, Colormap):
+        return cmap_or_name
+    return ensure_colormap(str(cmap_or_name))
+
+
+def _colormap_label_hex(cmap_or_name, *, bg_color: str = '#000000') -> str:
+    """Derive a crisp readable label color matching a pseudocolor LUT."""
+    is_dark = str(bg_color).lower() in ('#000000', 'black')
+    if isinstance(cmap_or_name, str) and cmap_or_name in ('gray', 'gray_r'):
+        return '#ffffff' if is_dark else '#111111'
+    try:
+        cmap = _resolve_export_colormap(cmap_or_name)
+        name = str(getattr(cmap, 'name', '')).lower()
+        if name in ('gray', 'gray_r', 'grays', 'gray_inv'):
+            return '#ffffff' if is_dark else '#111111'
+        rgb = np.asarray(cmap.map(np.array([0.88], dtype=np.float32))[0, :3], dtype=float)
+        if float(np.max(rgb) - np.min(rgb)) < 0.08:
+            return '#ffffff' if is_dark else '#111111'
+        if is_dark:
+            rgb = np.clip(rgb * 0.78 + 0.22, 0.0, 1.0)
+        else:
+            rgb = np.clip(rgb * 0.72, 0.0, 1.0)
+        return f'#{int(round(rgb[0] * 255)):02x}{int(round(rgb[1] * 255)):02x}{int(round(rgb[2] * 255)):02x}'
+    except Exception:
+        return '#ffffff' if is_dark else '#111111'
+
+
+def _colormap_swatch_icon(cmap_or_name, width: int = 36, height: int = 12) -> QIcon:
+    """Build a small horizontal LUT ramp icon for colormap dropdowns."""
+    try:
+        cmap = _resolve_export_colormap(cmap_or_name)
+        ramp = np.linspace(0.0, 1.0, max(2, width - 2), dtype=np.float32)
+        rgb = np.clip(cmap.map(ramp)[..., :3] * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+        img = np.full((height, width, 3), 68, dtype=np.uint8)
+        img[1:height - 1, 1:width - 1, :] = rgb[None, :, :]
+        qimg = QImage(img.data, width, height, width * 3, QImage.Format.Format_RGB888).copy()
+        return QIcon(QPixmap.fromImage(qimg))
+    except Exception:
+        return QIcon()
+
+
+def _lookup_colormap_override(layer, spec_name: str | None, colormap_overrides: dict | None):
+    if not colormap_overrides:
+        return None
+    if layer in colormap_overrides:
+        return colormap_overrides[layer]
+    if id(layer) in colormap_overrides:
+        return colormap_overrides[id(layer)]
+    if spec_name is not None and spec_name in colormap_overrides:
+        return colormap_overrides[spec_name]
+    cname = channel_presentation(layer)[0]
+    if cname in colormap_overrides:
+        return colormap_overrides[cname]
+    return None
+
+
+def _snapshot_with_colormap_override(layer, *, channel_index: int = 0, cmap_override=None):
+    spec = snapshot_channel_lut_spec(layer, channel_index=channel_index)
+    if cmap_override is None or spec.is_rgb:
+        return spec
+    cmap = _resolve_export_colormap(cmap_override)
+    colors = np.ascontiguousarray(np.asarray(cmap.colors, dtype=np.float32))
+    controls = np.ascontiguousarray(np.asarray(cmap.controls, dtype=np.float32))
+    interp = str(getattr(cmap, 'interpolation', 'linear'))
+    if '.' in interp:
+        interp = interp.split('.')[-1].lower()
+    h = hashlib.blake2b(digest_size=12)
+    h.update(colors.tobytes())
+    h.update(controls.tobytes())
+    h.update(interp.encode('ascii', errors='ignore'))
+    return replace(
+        spec,
+        colormap_name=str(getattr(cmap, 'name', 'gray')),
+        colormap_colors=colors,
+        colormap_controls=controls,
+        colormap_interpolation=interp,
+        colormap_digest=h.hexdigest(),
+    )
+
+
+def _render_export_panel_rgb(
+    layers: list,
+    *,
+    t_index: int | None = None,
+    z_index: int | None = None,
+    target_layers: list | None = None,
+    selected_channel_name: str | None = None,
+    colormap_overrides: dict | None = None,
+    force_grayscale: bool = False,
+) -> np.ndarray:
+    """Render one panel (single channel or merged channels) honoring export pseudocolor overrides."""
+    if target_layers is not None:
+        active = [(idx, layer) for idx, layer in enumerate(target_layers)]
+    elif selected_channel_name and selected_channel_name != 'All':
+        active = [
+            (idx, layer) for idx, layer in enumerate(layers)
+            if layer.visible and channel_presentation(layer)[0] == selected_channel_name
+        ]
+        if not active:
+            active = [
+                (idx, layer) for idx, layer in enumerate(layers)
+                if channel_presentation(layer)[0] == selected_channel_name
+            ]
+    else:
+        active = [(idx, layer) for idx, layer in enumerate(layers) if layer.visible]
+    if not active and layers:
+        active = [(0, layers[0])]
+    if not active:
+        return np.zeros((16, 16, 3), dtype=np.uint8)
+
+    contribs = []
+    for idx, layer in active:
+        plane = extract_2d_plane(layer, t_index=t_index, z_index=z_index)
+        cmap_ov = 'gray' if force_grayscale else _lookup_colormap_override(layer, selected_channel_name, colormap_overrides)
+        spec = _snapshot_with_colormap_override(layer, channel_index=idx, cmap_override=cmap_ov)
+        contribs.append(map_single_channel_float(plane, spec))
+    return composite_channel_contributions(contribs)
+
+
 def compose_publication_figure(
     layers: list,
     *,
@@ -701,6 +861,14 @@ def compose_publication_figure(
     match_viewer: bool = True,
     frame_time_s: float | None = None,
     total_frames: int | None = None,
+    colormap_overrides: dict | None = None,
+    label_overrides: dict[str, str] | None = None,
+    label_color_overrides: dict[str, str] | None = None,
+    panel_layers: dict[str, object] | None = None,
+    merge_layers: list | None = None,
+    grayscale_channels: bool = False,
+    label_placement: str | None = None,
+    label_position: str | None = None,
 ) -> Figure:
     """Create a Matplotlib Figure with high-res raster images and editable vector annotations."""
     panels = list(panel_specs)
@@ -710,6 +878,11 @@ def compose_publication_figure(
 
     use_overlay = overlay_config is not None and bool(match_viewer)
     cfg = overlay_config.clone() if use_overlay else None
+    if cfg is not None:
+        if label_placement in ('inside', 'outside'):
+            cfg.channel_labels.placement = label_placement
+        if label_position:
+            cfg.channel_labels.position = label_position
 
     eff_bg = cfg.panel_borders.canvas_bg if (cfg is not None and bg_color == '#000000') else bg_color
     eff_border_color = cfg.panel_borders.color if (cfg is not None and border_color == '#ffffff') else border_color
@@ -727,12 +900,17 @@ def compose_publication_figure(
         r_cnt = math.ceil(n_panels / c_cnt)
 
     # Determine image aspect ratio from first layer
-    sample_rgb = render_channels_rgb(layers, t_index=t_index, z_index=z_index)
+    sample_rgb = _render_export_panel_rgb(
+        layers, t_index=t_index, z_index=z_index,
+        target_layers=merge_layers, colormap_overrides=colormap_overrides,
+    )
     img_h, img_w = sample_rgb.shape[:2]
     aspect = img_w / max(1, img_h)
     cell_h = 3.0
     cell_w = cell_h * aspect
-    top_pad = 0.92 if (cfg is not None and cfg.channel_labels.visible and cfg.channel_labels.placement == 'outside') else 0.96
+    eff_placement = cfg.channel_labels.placement if cfg is not None else (label_placement or 'inside')
+    has_outside_top = (show_labels and eff_placement == 'outside') or panel_letters in ('upper', 'lower')
+    top_pad = 0.92 if has_outside_top else 0.96
     fig = Figure(figsize=(cell_w * c_cnt + 0.4, cell_h * r_cnt + 0.4), dpi=dpi, facecolor=eff_bg)
     fig.subplots_adjust(left=0.02, right=0.98, top=top_pad, bottom=0.02, wspace=spacing, hspace=spacing)
 
@@ -740,6 +918,7 @@ def compose_publication_figure(
     text_on_bg = '#ffffff' if eff_bg.lower() in ('#000000', 'black') else '#111111'
     inset_map = {f'Inset:{ins.name}': ins for ins in (insets or [])}
     panel_logical_w = max(180.0, cell_w * 96.0)
+    has_letters = panel_letters in ('upper', 'lower')
 
     for idx, (spec_name, spec_color) in enumerate(panels):
         ax = fig.add_subplot(r_cnt, c_cnt, idx + 1, facecolor=eff_bg)
@@ -749,18 +928,32 @@ def compose_publication_figure(
             ins = inset_map[spec_name]
             cy, cx = ins.center_yx
             rad = ins.radius_px
-            full = render_channels_rgb(layers, t_index=t_index, z_index=z_index)
+            full = _render_export_panel_rgb(
+                layers, t_index=t_index, z_index=z_index,
+                target_layers=merge_layers, colormap_overrides=colormap_overrides,
+            )
             y0, y1 = max(0, int(round(cy - rad))), min(img_h, int(round(cy + rad + 1)))
             x0, x1 = max(0, int(round(cx - rad))), min(img_w, int(round(cx + rad + 1)))
             rgb = full[y0:y1, x0:x1]
             title = ins.name
             panel_px_um = px_um
         elif is_merge:
-            rgb = render_channels_rgb(layers, t_index=t_index, z_index=z_index, selected_channel_name='All')
+            rgb = _render_export_panel_rgb(
+                layers, t_index=t_index, z_index=z_index,
+                target_layers=merge_layers, selected_channel_name='All',
+                colormap_overrides=colormap_overrides,
+            )
             title = 'Merge'
             panel_px_um = px_um
         else:
-            rgb = render_channels_rgb(layers, t_index=t_index, z_index=z_index, selected_channel_name=spec_name)
+            explicit_layer = panel_layers.get(spec_name) if panel_layers else None
+            rgb = _render_export_panel_rgb(
+                layers, t_index=t_index, z_index=z_index,
+                target_layers=[explicit_layer] if explicit_layer is not None else None,
+                selected_channel_name=spec_name,
+                colormap_overrides=colormap_overrides,
+                force_grayscale=bool(grayscale_channels),
+            )
             title = spec_name
             panel_px_um = px_um
 
@@ -802,18 +995,41 @@ def compose_publication_figure(
                                           linewidth=roi_lw)
                         ax.add_patch(poly)
 
-        # Channel name label (vector text)
+        # Channel / top-left panel label (vector text)
         if show_labels:
+            ov_text = label_overrides.get(spec_name) if (label_overrides is not None and spec_name in label_overrides) else None
+            ov_color = label_color_overrides.get(spec_name) if (label_color_overrides is not None and spec_name in label_color_overrides) else None
             if cfg is not None:
                 draw_channel_label_matplotlib(
                     ax, title, spec_color, cfg.channel_labels,
                     bg_color=eff_bg, panel_logical_w=panel_logical_w,
+                    override_text=ov_text, override_color=ov_color,
+                    has_panel_letter=has_letters,
                 )
             else:
-                lbl_color = spec_color if (eff_bg.lower() in ('#000000', 'black') and spec_name != 'Merge') else text_on_bg
-                ax.text(0.03, 0.96, title, transform=ax.transAxes, color=lbl_color,
-                        fontsize=label_font_size, fontweight='bold', va='top', ha='left',
-                        bbox={'facecolor': eff_bg, 'alpha': 0.55, 'edgecolor': 'none', 'pad': 1.5})
+                disp_title = title if ov_text is None else str(ov_text)
+                if disp_title:
+                    if ov_color:
+                        lbl_color = str(ov_color)
+                    elif eff_bg.lower() in ('#000000', 'black') and spec_name != 'Merge':
+                        lbl_color = spec_color
+                    else:
+                        lbl_color = text_on_bg
+                    pos_key = label_position or 'top_left'
+                    if eff_placement == 'outside':
+                        ha = 'left' if 'left' in pos_key else ('right' if 'right' in pos_key else 'center')
+                        x_ax = (0.09 if has_letters else 0.0) if ha == 'left' else (1.0 if ha == 'right' else 0.5)
+                        ax.text(
+                            x_ax, 1.02, disp_title, transform=ax.transAxes, color=lbl_color,
+                            fontsize=label_font_size, fontweight='bold', va='bottom', ha=ha,
+                        )
+                    else:
+                        x_ax, y_ax, ha, va = _axes_anchor_xy(pos_key, 0.03, 0.04)
+                        ax.text(
+                            x_ax, y_ax, disp_title, transform=ax.transAxes, color=lbl_color,
+                            fontsize=label_font_size, fontweight='bold', va=va, ha=ha,
+                            bbox={'facecolor': eff_bg, 'alpha': 0.55, 'edgecolor': 'none', 'pad': 1.5},
+                        )
 
         # Panel letter A, B, C...
         if panel_letters in ('upper', 'lower') and idx < 26:
@@ -937,6 +1153,30 @@ def save_publication_figure(fig: Figure, path: str | Path, dpi: int = 300):
             fig.savefig(str(path), dpi=dpi, facecolor=fig.get_facecolor(), bbox_inches='tight')
 
 
+@dataclass
+class _ExportPanelEntry:
+    """Editable per-panel export configuration (label, pseudocolor, label color, visibility)."""
+
+    key: str
+    source_name: str
+    layer: object | None
+    checked: bool = True
+    label: str = ''
+    default_label: str = ''
+    colormap: object | None = None
+    default_colormap: object | None = None
+    default_color_hex: str = '#ffffff'
+    custom_label_color: str | None = None
+
+    @property
+    def is_merge(self) -> bool:
+        return self.layer is None
+
+    @property
+    def is_rgb(self) -> bool:
+        return bool(self.layer is not None and getattr(self.layer, 'rgb', False))
+
+
 class FigureExportDialog(QDialog):
     """Interactive scientific Figure Composer and Multi-Format Exporter (Section VIII.1–2)."""
 
@@ -953,34 +1193,94 @@ class FigureExportDialog(QDialog):
         self._overlay_config = overlay_config.clone() if overlay_config is not None else None
         self._current_time_s = current_time_s
         self._total_frames = total_frames
+        self._available_cmaps = _ordered_export_colormaps()
+        self._cmap_icons: dict[str, QIcon] = {name: _colormap_swatch_icon(name) for name in self._available_cmaps}
+        self._rebuilding_table = False
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(80)
+        self._preview_timer.timeout.connect(self._update_preview)
 
         self.setWindowTitle('Scientific Figure Export')
-        self.resize(960, 620)
+        self.resize(1100, 680)
         root = QHBoxLayout(self)
 
-        # Left column: layout controls
-        left = QVBoxLayout()
-        left.addWidget(QLabel('Channel Panel Order (drag or use Up/Down):'))
-        self.panel_list = QListWidget(self)
-        self.panel_list.setMaximumHeight(130)
+        # Build editable panel entries (one per channel + Merge if multi-channel)
+        pres = channel_presentations(self.layers)
+        custom_names = (
+            dict(self._overlay_config.channel_labels.custom_names)
+            if self._overlay_config is not None else {}
+        )
+        self._entries: list[_ExportPanelEntry] = []
         for layer in self.layers:
-            cname, ccol = channel_presentation(layer)
-            item = QListWidgetItem(cname, self.panel_list)
-            item.setData(Qt.ItemDataRole.UserRole, (cname, ccol))
-            item.setCheckState(Qt.CheckState.Checked)
+            base_name, _ = channel_presentation(layer)
+            unique_name, ccol = pres[layer]
+            init_label = custom_names.get(base_name, custom_names.get(unique_name, unique_name))
+            orig_cmap = getattr(layer, 'colormap', None)
+            self._entries.append(_ExportPanelEntry(
+                key=unique_name,
+                source_name=unique_name,
+                layer=layer,
+                checked=True,
+                label=init_label,
+                default_label=init_label,
+                colormap=orig_cmap,
+                default_colormap=orig_cmap,
+                default_color_hex=ccol,
+                custom_label_color=None,
+            ))
         if len(self.layers) > 1:
-            m_item = QListWidgetItem('Merge', self.panel_list)
-            m_item.setData(Qt.ItemDataRole.UserRole, ('Merge', '#ffffff'))
-            m_item.setCheckState(Qt.CheckState.Checked)
-        left.addWidget(self.panel_list)
+            merge_txt = (
+                self._overlay_config.channel_labels.merge_text
+                if self._overlay_config is not None else 'Merge'
+            )
+            merge_txt = custom_names.get('Merge', merge_txt)
+            self._entries.append(_ExportPanelEntry(
+                key='Merge',
+                source_name='Merge',
+                layer=None,
+                checked=True,
+                label=merge_txt,
+                default_label=merge_txt,
+                colormap=None,
+                default_colormap=None,
+                default_color_hex='#ffffff',
+                custom_label_color=None,
+            ))
+
+        # Left column: scrollable controls for panel labels, pseudocolors, layout, and export
+        left_wrap = QWidget(self)
+        left = QVBoxLayout(left_wrap)
+        left.setContentsMargins(0, 0, 4, 0)
+        left.addWidget(QLabel('Panels — Top-Left Label & Pseudocolor (order via Up/Down):'))
+
+        self.panel_table = QTableWidget(0, 4, self)
+        self.panel_table.setHorizontalHeaderLabels(['Channel', 'Top-Left Label', 'Pseudocolor', 'Color'])
+        self.panel_table.verticalHeader().setVisible(False)
+        self.panel_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.panel_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.panel_table.setMinimumHeight(130)
+        self.panel_table.setMaximumHeight(210)
+        hdr = self.panel_table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        self.panel_table.setColumnWidth(2, 132)
+        self.panel_table.setColumnWidth(3, 56)
+        self.panel_table.itemChanged.connect(self._on_panel_item_changed)
+        left.addWidget(self.panel_table)
 
         ord_row = QHBoxLayout()
         up_btn = QPushButton('Move Up')
         dn_btn = QPushButton('Move Down')
+        reset_btn = QPushButton('Reset Labels & Colors')
         up_btn.clicked.connect(lambda: self._move_item(-1))
         dn_btn.clicked.connect(lambda: self._move_item(1))
+        reset_btn.clicked.connect(self._reset_panels)
         ord_row.addWidget(up_btn)
         ord_row.addWidget(dn_btn)
+        ord_row.addWidget(reset_btn)
         left.addLayout(ord_row)
 
         form = QFormLayout()
@@ -989,7 +1289,7 @@ class FigureExportDialog(QDialog):
         self.rows_spin.setValue(1)
         self.cols_spin = QSpinBox()
         self.cols_spin.setRange(1, 10)
-        self.cols_spin.setValue(max(1, self.panel_list.count()))
+        self.cols_spin.setValue(max(1, len(self._entries)))
         self.spacing_spin = QDoubleSpinBox()
         self.spacing_spin.setRange(0.0, 0.5)
         self.spacing_spin.setSingleStep(0.02)
@@ -997,9 +1297,20 @@ class FigureExportDialog(QDialog):
         self.bg_combo = QComboBox()
         self.bg_combo.addItem('Black', '#000000')
         self.bg_combo.addItem('White', '#ffffff')
+        if self._overlay_config is not None and str(self._overlay_config.panel_borders.canvas_bg).lower() in ('#ffffff', 'white'):
+            self.bg_combo.setCurrentIndex(1)
         self.border_spin = QDoubleSpinBox()
         self.border_spin.setRange(0.0, 6.0)
         self.border_spin.setValue(1.0)
+        self.label_pos_combo = QComboBox()
+        for title, val in _EXPORT_LABEL_POSITIONS:
+            self.label_pos_combo.addItem(title, val)
+        if self._overlay_config is not None:
+            init_pos = (self._overlay_config.channel_labels.placement, self._overlay_config.channel_labels.position)
+            for idx in range(self.label_pos_combo.count()):
+                if self.label_pos_combo.itemData(idx) == init_pos:
+                    self.label_pos_combo.setCurrentIndex(idx)
+                    break
         self.letters_combo = QComboBox()
         self.letters_combo.addItem('None', 'none')
         self.letters_combo.addItem('A, B, C…', 'upper')
@@ -1014,27 +1325,35 @@ class FigureExportDialog(QDialog):
             self.dpi_combo.addItem(f'{d} DPI', d)
         self.dpi_combo.setCurrentIndex(1)
         self.font_spin = QDoubleSpinBox()
-        self.font_spin.setRange(6.0, 28.0)
-        self.font_spin.setValue(11.0)
+        self.font_spin.setRange(6.0, 36.0)
+        init_font = (
+            float(self._overlay_config.channel_labels.font_size)
+            if self._overlay_config is not None else 11.0
+        )
+        self.font_spin.setValue(init_font)
 
         form.addRow('Rows', self.rows_spin)
         form.addRow('Columns', self.cols_spin)
         form.addRow('Spacing', self.spacing_spin)
         form.addRow('Background', self.bg_combo)
         form.addRow('Border Width', self.border_spin)
-        form.addRow('Panel Labels', self.letters_combo)
+        form.addRow('Label Position', self.label_pos_combo)
+        form.addRow('Panel Letters', self.letters_combo)
         form.addRow('Scale Bar', self.scale_spin)
-        form.addRow('Font Size', self.font_spin)
+        form.addRow('Label Font Size', self.font_spin)
         form.addRow('Resolution', self.dpi_combo)
         left.addLayout(form)
 
         self.match_viewer_cb = QCheckBox('Match Viewer Style (Overlay Studio)')
         self.match_viewer_cb.setChecked(self._overlay_config is not None)
         self.match_viewer_cb.setEnabled(self._overlay_config is not None)
-        self.show_labels_cb = QCheckBox('Show Channel Names')
+        self.show_labels_cb = QCheckBox('Show Top-Left Labels')
         self.show_labels_cb.setChecked(
             self._overlay_config.channel_labels.visible if self._overlay_config is not None else True
         )
+        self.grayscale_channels_cb = QCheckBox('Grayscale Single Panels (Keep Colored Merge)')
+        self.grayscale_channels_cb.setChecked(False)
+        self.grayscale_channels_cb.setVisible(len(self.layers) > 1)
         self.show_scale_cb = QCheckBox('Show Scale Bars')
         self.show_scale_cb.setChecked(
             self._overlay_config.scale_bar.visible if self._overlay_config is not None else True
@@ -1043,7 +1362,10 @@ class FigureExportDialog(QDialog):
         self.show_rois_cb.setEnabled(bool(self.rois))
         self.show_insets_cb = QCheckBox(f'Include Pinned Insets ({len(self.insets)})')
         self.show_insets_cb.setEnabled(bool(self.insets))
-        for cb in (self.match_viewer_cb, self.show_labels_cb, self.show_scale_cb, self.show_rois_cb, self.show_insets_cb):
+        for cb in (
+            self.match_viewer_cb, self.show_labels_cb, self.grayscale_channels_cb,
+            self.show_scale_cb, self.show_rois_cb, self.show_insets_cb,
+        ):
             left.addWidget(cb)
 
         exp_row = QHBoxLayout()
@@ -1056,7 +1378,14 @@ class FigureExportDialog(QDialog):
         exp_row.addWidget(ome_btn)
         left.addLayout(exp_row)
         left.addStretch(1)
-        root.addLayout(left, 2)
+
+        left_scroll = QScrollArea(self)
+        left_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        left_scroll.setWidgetResizable(True)
+        left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        left_scroll.setMinimumWidth(440)
+        left_scroll.setWidget(left_wrap)
+        root.addWidget(left_scroll, 2)
 
         # Right column: live WYSIWYG preview
         right = QVBoxLayout()
@@ -1070,34 +1399,296 @@ class FigureExportDialog(QDialog):
         right.addWidget(refresh_btn, alignment=Qt.AlignmentFlag.AlignRight)
         root.addLayout(right, 3)
 
-        self.panel_list.itemChanged.connect(self._update_preview)
+        self._rebuild_panel_table()
         for w in (self.rows_spin, self.cols_spin, self.spacing_spin, self.border_spin, self.scale_spin, self.font_spin):
             w.valueChanged.connect(self._update_preview)
-        for w in (self.bg_combo, self.letters_combo):
-            w.currentIndexChanged.connect(self._update_preview)
-        for cb in (self.match_viewer_cb, self.show_labels_cb, self.show_scale_cb, self.show_rois_cb, self.show_insets_cb):
+        for w in (self.bg_combo, self.label_pos_combo, self.letters_combo):
+            w.currentIndexChanged.connect(self._on_style_combo_changed)
+        for cb in (
+            self.match_viewer_cb, self.show_labels_cb,
+            self.show_scale_cb, self.show_rois_cb, self.show_insets_cb,
+        ):
             cb.toggled.connect(self._update_preview)
+        self.grayscale_channels_cb.toggled.connect(self._on_style_combo_changed)
         self._update_preview()
 
+    def _effective_entry_color(self, entry: _ExportPanelEntry) -> str:
+        bg = self.bg_combo.currentData() or '#000000'
+        if entry.custom_label_color:
+            return entry.custom_label_color
+        if entry.is_merge:
+            return '#ffffff' if str(bg).lower() in ('#000000', 'black') else '#111111'
+        if self.grayscale_channels_cb.isChecked():
+            return '#ffffff' if str(bg).lower() in ('#000000', 'black') else '#111111'
+        if entry.colormap is entry.default_colormap and entry.default_color_hex:
+            if str(bg).lower() in ('#000000', 'black'):
+                return entry.default_color_hex
+        if entry.colormap is not None:
+            return _colormap_label_hex(entry.colormap, bg_color=bg)
+        return entry.default_color_hex
+
+    def _style_color_button(self, btn: QPushButton, entry: _ExportPanelEntry):
+        col = self._effective_entry_color(entry)
+        is_custom = entry.custom_label_color is not None
+        lum = QColor(col).lightness()
+        fg = '#111111' if lum >= 145 else '#ffffff'
+        btn.setText('Custom' if is_custom else 'Auto')
+        btn.setToolTip(
+            f'Label color: {col} ({"Custom" if is_custom else "Auto from pseudocolor"})\n'
+            'Left-click to choose color; right-click to reset to Auto.'
+        )
+        btn.setStyleSheet(
+            f'QPushButton {{ background: {col}; color: {fg}; border: 1px solid #666; '
+            f'border-radius: 3px; padding: 1px 4px; font-size: 11px; }}'
+        )
+
+    def _rebuild_panel_table(self, selected_row: int | None = None):
+        self._rebuilding_table = True
+        try:
+            self.panel_table.setRowCount(len(self._entries))
+            for row, entry in enumerate(self._entries):
+                self.panel_table.setRowHeight(row, 28)
+                # Col 0: Checkable channel identifier
+                ch_item = QTableWidgetItem(entry.source_name)
+                ch_item.setFlags(
+                    Qt.ItemFlag.ItemIsEnabled
+                    | Qt.ItemFlag.ItemIsSelectable
+                    | Qt.ItemFlag.ItemIsUserCheckable
+                )
+                ch_item.setCheckState(Qt.CheckState.Checked if entry.checked else Qt.CheckState.Unchecked)
+                self.panel_table.setItem(row, 0, ch_item)
+
+                # Col 1: Directly editable top-left label
+                lbl_edit = QLineEdit(entry.label, self.panel_table)
+                lbl_edit.setPlaceholderText('(hidden)')
+                lbl_edit.setToolTip('Top-left label rendered on this panel (leave empty to hide)')
+                lbl_edit.textChanged.connect(lambda text, e=entry: self._on_label_edited(e, text))
+                self.panel_table.setCellWidget(row, 1, lbl_edit)
+
+                # Col 2: Per-channel pseudocolor (colormap) dropdown with swatch ramp
+                if entry.is_merge:
+                    m_lbl = QLabel('Follow Channels', self.panel_table)
+                    m_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                    m_lbl.setStyleSheet('color: #9aa0a6; font-size: 11px;')
+                    self.panel_table.setCellWidget(row, 2, m_lbl)
+                elif entry.is_rgb:
+                    r_lbl = QLabel('RGB', self.panel_table)
+                    r_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                    r_lbl.setStyleSheet('color: #9aa0a6; font-size: 11px;')
+                    self.panel_table.setCellWidget(row, 2, r_lbl)
+                else:
+                    combo = QComboBox(self.panel_table)
+                    combo.setIconSize(QSize(36, 12))
+                    combo.setToolTip('Pseudocolor (LUT / Colormap) used when exporting this channel')
+                    orig_name = str(getattr(entry.default_colormap, 'name', '')) if entry.default_colormap is not None else ''
+                    if entry.default_colormap is not None and orig_name not in self._available_cmaps:
+                        combo.addItem(
+                            _colormap_swatch_icon(entry.default_colormap),
+                            orig_name or 'Current',
+                            entry.default_colormap,
+                        )
+                    for name in self._available_cmaps:
+                        combo.addItem(self._cmap_icons.get(name, QIcon()), name, name)
+                    combo.addItem('Custom Color…', '__custom__')
+                    # Select current colormap
+                    sel_idx = 0
+                    cur_name = (
+                        entry.colormap if isinstance(entry.colormap, str)
+                        else str(getattr(entry.colormap, 'name', ''))
+                    )
+                    matched = False
+                    for idx in range(combo.count() - 1):
+                        data = combo.itemData(idx)
+                        if (isinstance(data, str) and data == cur_name) or (data is entry.colormap):
+                            sel_idx = idx
+                            matched = True
+                            break
+                    if not matched and isinstance(entry.colormap, Colormap):
+                        ins_idx = combo.count() - 1
+                        combo.insertItem(
+                            ins_idx,
+                            _colormap_swatch_icon(entry.colormap),
+                            cur_name or 'Custom',
+                            entry.colormap,
+                        )
+                        sel_idx = ins_idx
+                    combo.setCurrentIndex(sel_idx)
+                    combo.setProperty('_prev_idx', sel_idx)
+                    combo.currentIndexChanged.connect(
+                        lambda _i, c=combo, e=entry, r=row: self._on_colormap_changed(e, c, r)
+                    )
+                    self.panel_table.setCellWidget(row, 2, combo)
+
+                # Col 3: Clickable label color button (right-click resets to Auto)
+                col_btn = QPushButton(self.panel_table)
+                col_btn.setFixedHeight(22)
+                col_btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+                self._style_color_button(col_btn, entry)
+                col_btn.clicked.connect(lambda _c=False, e=entry, b=col_btn: self._pick_label_color(e, b))
+                col_btn.customContextMenuRequested.connect(
+                    lambda _pt, e=entry, b=col_btn: self._clear_label_color(e, b)
+                )
+                self.panel_table.setCellWidget(row, 3, col_btn)
+
+            if selected_row is not None and 0 <= selected_row < len(self._entries):
+                self.panel_table.selectRow(selected_row)
+        finally:
+            self._rebuilding_table = False
+
+    def _refresh_color_buttons(self):
+        for row, entry in enumerate(self._entries):
+            btn = self.panel_table.cellWidget(row, 3)
+            if isinstance(btn, QPushButton):
+                self._style_color_button(btn, entry)
+
+    def _on_panel_item_changed(self, item: QTableWidgetItem):
+        if self._rebuilding_table or item.column() != 0:
+            return
+        row = item.row()
+        if 0 <= row < len(self._entries):
+            self._entries[row].checked = (item.checkState() == Qt.CheckState.Checked)
+            self._update_preview()
+
+    def _on_label_edited(self, entry: _ExportPanelEntry, text: str):
+        entry.label = text
+        if not self._rebuilding_table:
+            self._preview_timer.start()
+
+    def _on_colormap_changed(self, entry: _ExportPanelEntry, combo: QComboBox, row: int):
+        data = combo.currentData()
+        if data == '__custom__':
+            cur_hex = _colormap_label_hex(entry.colormap, bg_color='#000000') if entry.colormap is not None else '#00ffff'
+            chosen = QColorDialog.getColor(QColor(cur_hex), self, f'Custom Pseudocolor — {entry.source_name}')
+            if not chosen.isValid():
+                prev = combo.property('_prev_idx')
+                if isinstance(prev, int) and 0 <= prev < combo.count() - 1:
+                    combo.blockSignals(True)
+                    combo.setCurrentIndex(prev)
+                    combo.blockSignals(False)
+                return
+            hex_col = chosen.name().lower()
+            cmap = Colormap(
+                [[0.0, 0.0, 0.0, 1.0], [chosen.redF(), chosen.greenF(), chosen.blueF(), 1.0]],
+                name=f'custom_{hex_col}',
+            )
+            ins_idx = combo.count() - 1
+            combo.blockSignals(True)
+            combo.insertItem(ins_idx, _colormap_swatch_icon(cmap), f'Custom ({hex_col})', cmap)
+            combo.setCurrentIndex(ins_idx)
+            combo.blockSignals(False)
+            data = cmap
+        combo.setProperty('_prev_idx', combo.currentIndex())
+        entry.colormap = data
+        btn = self.panel_table.cellWidget(row, 3)
+        if isinstance(btn, QPushButton):
+            self._style_color_button(btn, entry)
+        if not self._rebuilding_table:
+            self._update_preview()
+
+    def _pick_label_color(self, entry: _ExportPanelEntry, btn: QPushButton):
+        cur = QColor(self._effective_entry_color(entry))
+        chosen = QColorDialog.getColor(cur, self, f'Label Color — {entry.source_name}')
+        if not chosen.isValid():
+            return
+        entry.custom_label_color = chosen.name().lower()
+        self._style_color_button(btn, entry)
+        self._update_preview()
+
+    def _clear_label_color(self, entry: _ExportPanelEntry, btn: QPushButton):
+        entry.custom_label_color = None
+        self._style_color_button(btn, entry)
+        self._update_preview()
+
+    def _on_style_combo_changed(self):
+        self._refresh_color_buttons()
+        self._update_preview()
+
+    def _reset_panels(self):
+        for entry in self._entries:
+            entry.label = entry.default_label
+            entry.colormap = entry.default_colormap
+            entry.custom_label_color = None
+        self._rebuild_panel_table(self.panel_table.currentRow())
+        self._update_preview()
+
+    def set_panel_label(self, row: int, text: str):
+        """Programmatically set a panel's top-left label text."""
+        if 0 <= row < len(self._entries):
+            self._entries[row].label = str(text)
+            edit = self.panel_table.cellWidget(row, 1)
+            if isinstance(edit, QLineEdit):
+                edit.setText(str(text))
+            self._update_preview()
+
+    def set_panel_colormap(self, row: int, colormap_name: str):
+        """Programmatically select a channel panel's pseudocolor (colormap)."""
+        if 0 <= row < len(self._entries):
+            combo = self.panel_table.cellWidget(row, 2)
+            if isinstance(combo, QComboBox):
+                idx = combo.findData(colormap_name)
+                if idx < 0:
+                    idx = combo.findText(colormap_name)
+                if idx >= 0:
+                    combo.setCurrentIndex(idx)
+                    return
+            self._entries[row].colormap = colormap_name
+            self._refresh_color_buttons()
+            self._update_preview()
+
+    def set_panel_label_color(self, row: int, color_hex: str | None):
+        """Programmatically set or reset (None) a panel's top-left label color."""
+        if 0 <= row < len(self._entries):
+            self._entries[row].custom_label_color = str(color_hex) if color_hex else None
+            self._refresh_color_buttons()
+            self._update_preview()
+
     def _move_item(self, delta: int):
-        row = self.panel_list.currentRow()
+        row = self.panel_table.currentRow()
         new_row = row + delta
-        if 0 <= row < self.panel_list.count() and 0 <= new_row < self.panel_list.count():
-            item = self.panel_list.takeItem(row)
-            self.panel_list.insertItem(new_row, item)
-            self.panel_list.setCurrentRow(new_row)
+        if 0 <= row < len(self._entries) and 0 <= new_row < len(self._entries):
+            entry = self._entries.pop(row)
+            self._entries.insert(new_row, entry)
+            self._rebuild_panel_table(selected_row=new_row)
             self._update_preview()
 
     def _build_figure(self, dpi: int = 120) -> Figure:
         specs = []
-        for i in range(self.panel_list.count()):
-            item = self.panel_list.item(i)
-            if item.checkState() == Qt.CheckState.Checked:
-                specs.append(item.data(Qt.ItemDataRole.UserRole))
+        label_overrides: dict[str, str] = {}
+        label_color_overrides: dict[str, str] = {}
+        colormap_overrides: dict[object, object] = {}
+        panel_layers: dict[str, object] = {}
+
+        for entry in self._entries:
+            eff_col = self._effective_entry_color(entry)
+            if not entry.is_merge and entry.layer is not None:
+                panel_layers[entry.key] = entry.layer
+                if entry.colormap is not None and not entry.is_rgb:
+                    colormap_overrides[entry.layer] = entry.colormap
+            label_overrides[entry.key] = entry.label
+            label_color_overrides[entry.key] = eff_col
+            if entry.checked:
+                specs.append((entry.key, eff_col))
+
         if not specs:
             specs = [('Merge', '#ffffff')]
-        bg = self.bg_combo.currentData()
-        border = '#ffffff' if bg == '#000000' else '#222222'
+
+        bg = self.bg_combo.currentData() or '#000000'
+        border = '#ffffff' if str(bg).lower() in ('#000000', 'black') else '#222222'
+        placement, position = self.label_pos_combo.currentData() or ('inside', 'top_left')
+
+        eff_cfg = None
+        if self._overlay_config is not None and self.match_viewer_cb.isChecked():
+            eff_cfg = self._overlay_config.clone()
+            eff_cfg.panel_borders.canvas_bg = bg
+            eff_cfg.channel_labels.visible = self.show_labels_cb.isChecked()
+            eff_cfg.channel_labels.font_size = float(self.font_spin.value())
+            eff_cfg.channel_labels.placement = placement
+            eff_cfg.channel_labels.position = position
+
+        # Include all scene channels in Merge (honoring checked channels if any channel rows exist)
+        checked_channel_layers = [e.layer for e in self._entries if e.checked and e.layer is not None]
+        merge_layers = checked_channel_layers if checked_channel_layers else list(self.layers)
+
         return compose_publication_figure(
             self.layers,
             panel_specs=specs,
@@ -1119,10 +1710,18 @@ class FigureExportDialog(QDialog):
             insets=self.insets,
             show_insets=self.show_insets_cb.isChecked(),
             dpi=dpi,
-            overlay_config=self._overlay_config,
+            overlay_config=eff_cfg,
             match_viewer=self.match_viewer_cb.isChecked(),
             frame_time_s=self._current_time_s,
             total_frames=self._total_frames,
+            colormap_overrides=colormap_overrides,
+            label_overrides=label_overrides,
+            label_color_overrides=label_color_overrides,
+            panel_layers=panel_layers,
+            merge_layers=merge_layers,
+            grayscale_channels=self.grayscale_channels_cb.isChecked(),
+            label_placement=placement,
+            label_position=position,
         )
 
     def _update_preview(self):

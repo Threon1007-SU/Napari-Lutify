@@ -37,7 +37,7 @@ from qtpy.QtWidgets import (
     QDockWidget, QFileDialog, QFrame, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
     QListWidget, QListWidgetItem, QMenu, QMessageBox, QProgressBar, QPushButton, QScrollArea,
     QShortcut, QSizePolicy, QStackedWidget, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
-    QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QToolBar, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from ._colocalization import ColocalizationDialog
@@ -277,6 +277,83 @@ class _FileGroup:
         return self.scene.layers if self.scene is not None else []
 
 
+class _VerticalToolbarScrollArea(QScrollArea):
+    """Single-column vertical toolbar scroll viewport reserving system scrollbar width when needed."""
+
+    _CONTENT_WIDTH = 40
+    _CONTENT_HEIGHT = 436
+    _MIN_HEIGHT = 40
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName('lutifyVerticalToolbarScroll')
+        self.setFrameShape(QScrollArea.Shape.NoFrame)
+        self.setWidgetResizable(True)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
+        self.setFixedWidth(self._CONTENT_WIDTH)
+        self.verticalScrollBar().rangeChanged.connect(self._on_scroll_range_changed)
+
+    def _scrollbar_extent(self) -> int:
+        vsb = self.verticalScrollBar()
+        if vsb is None:
+            return 0
+        extent = vsb.sizeHint().width()
+        if vsb.isVisible() and vsb.width() > extent:
+            extent = vsb.width()
+        if extent <= 0:
+            extent = self.style().pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent, None, vsb)
+        return max(0, int(extent))
+
+    def _sync_width(self):
+        widget = self.widget()
+        if widget is not None:
+            hint = widget.minimumSizeHint()
+            content_w = hint.width() if hint.width() > 0 else self._CONTENT_WIDTH
+            content_h = hint.height() if hint.height() > 0 else self._CONTENT_HEIGHT
+        else:
+            content_w = self._CONTENT_WIDTH
+            content_h = self._CONTENT_HEIGHT
+        avail_h = self.contentsRect().height()
+        vsb = self.verticalScrollBar()
+        if avail_h > 0:
+            needs_vscroll = avail_h < content_h
+        else:
+            needs_vscroll = bool(vsb is not None and vsb.maximum() > 0)
+        sb_w = self._scrollbar_extent() if needs_vscroll else 0
+        target = content_w + sb_w + 2 * self.frameWidth()
+        if self.minimumWidth() != target or self.maximumWidth() != target:
+            self.setFixedWidth(target)
+            self.updateGeometry()
+
+    def _on_scroll_range_changed(self, _minimum: int, _maximum: int):
+        self._sync_width()
+
+    def setWidget(self, widget):
+        super().setWidget(widget)
+        self._sync_width()
+
+    def minimumSizeHint(self):
+        return QSize(self.minimumWidth(), self._MIN_HEIGHT)
+
+    def sizeHint(self):
+        return QSize(self.minimumWidth(), self._MIN_HEIGHT)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._sync_width()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync_width()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.StyleChange, QEvent.Type.FontChange):
+            self._sync_width()
+
+
 class NapariLutify(QWidget):
     """Professional multichannel microscopy workstation and file browser for napari."""
 
@@ -315,6 +392,10 @@ class NapariLutify(QWidget):
         self._immersive_snapshot: dict = {}
         self._immersive_shortcuts: list = []
         self._immersive_watcher: _ImmersiveEdgeWatcher | None = None
+        self._tools_bar: QToolBar | None = None
+        self._tools_scroll: _VerticalToolbarScrollArea | None = None
+        self.measurement_tools: QWidget | None = None
+        self._measurements: MeasurementOverlay | None = None
         self._file_tooltip_cache: dict = {}
         self._project_path: Path | None = None
         self._project_notes: str = ''
@@ -426,21 +507,6 @@ class NapariLutify(QWidget):
         toolbar.addWidget(self._settings_host)
         self._top_bar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         panel.addWidget(self._top_bar)
-
-        panel.addSpacing(8)
-        self.measurement_tools = QWidget(self)
-        self.measurement_tools.setMinimumWidth(0)
-        tools_layout = QHBoxLayout(self.measurement_tools)
-        tools_layout.setContentsMargins(0, 0, 0, 0)
-        tools_layout.setSpacing(4)
-        panel.addWidget(self.measurement_tools)
-
-        panel.addSpacing(8)
-        self._toolbar_separator = QFrame(self)
-        self._toolbar_separator.setObjectName('lutifyToolbarSeparator')
-        self._toolbar_separator.setFrameShape(QFrame.Shape.HLine)
-        self._toolbar_separator.setFixedHeight(1)
-        panel.addWidget(self._toolbar_separator)
         panel.addSpacing(8)
 
         self._load_progress = QProgressBar(self)
@@ -624,8 +690,6 @@ class NapariLutify(QWidget):
         compact_appearance = w < 309
         self.appearance.setVisible(not compact_appearance)
         self.appearance_icon_button.setVisible(compact_appearance)
-        if self._running and hasattr(self, '_measurements'):
-            self._measurements.reflow_toolbar(w)
 
     def hideEvent(self, event):
         super().hideEvent(event)
@@ -712,11 +776,30 @@ class NapariLutify(QWidget):
                 self._current = key
                 self._groups[key].active_scene = series
         settings = get_plugin_settings(PLUGIN_NAME)
+        self._tools_bar = QToolBar('Measurement Tools', main_window)
+        self._tools_bar.setObjectName('napariLutifyToolbar')
+        self._tools_bar.setOrientation(Qt.Orientation.Vertical)
+        self._tools_bar.setAllowedAreas(Qt.ToolBarArea.LeftToolBarArea)
+        self._tools_bar.setMovable(False)
+        self._tools_bar.setFloatable(False)
+        self._tools_bar.setContentsMargins(0, 0, 0, 0)
+        if self._tools_bar.layout() is not None:
+            self._tools_bar.layout().setContentsMargins(0, 0, 0, 0)
+            self._tools_bar.layout().setSpacing(0)
+        self._tools_scroll = _VerticalToolbarScrollArea(self._tools_bar)
+        self.measurement_tools = QWidget(self._tools_scroll)
+        self.measurement_tools.setObjectName('lutifyMeasurementTools')
+        self.measurement_tools.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self._measurements = MeasurementOverlay(
             qt_viewer.canvas, self.viewer, settings.measurements,
             self.measurement_tools, settings_host=self._settings_host,
             overlay_config=self.overlay_config,
         )
+        self._tools_scroll.setWidget(self.measurement_tools)
+        self._tools_bar.addWidget(self._tools_scroll)
+        main_window.addToolBar(Qt.ToolBarArea.LeftToolBarArea, self._tools_bar)
+        self._tools_bar.show()
+        main_window.resizeDocks([dock], [360], Qt.Orientation.Horizontal)
         suspended = getattr(qt_viewer, '_lutify_measurements', None)
         if suspended is not None:
             suspended.restore(self.viewer.layers, self._measurements, {
@@ -1814,7 +1897,7 @@ class NapariLutify(QWidget):
             if hasattr(self, '_montage'):
                 self._montage.set_panel_style(cfg.panel_borders)
             self._apply_canvas_background()
-            if sync_measurements and hasattr(self, '_measurements'):
+            if sync_measurements and self._measurements is not None:
                 self._measurements.set_overlay_config(cfg, sync_setting=True)
             if self._scene is not None:
                 self._build_channel_bar(self._scene.images)
@@ -1992,6 +2075,7 @@ class NapariLutify(QWidget):
             self._immersive_snapshot = {
                 'dock': dock.isVisible() if dock is not None else True,
                 'controls': self._controls_dock.isVisible() if hasattr(self, '_controls_dock') and self._controls_dock is not None else True,
+                'tools_bar': self._tools_bar.isVisible() if self._tools_bar is not None else False,
                 'studio_dock': self._overlay_studio_dock.isVisible() if self._overlay_studio_dock is not None else False,
                 'studio_float': self._overlay_studio.isVisible() if (self._overlay_studio is not None and not self._overlay_studio_docked) else False,
                 'menu_bar': menu_bar.isVisible() if menu_bar is not None else True,
@@ -2004,6 +2088,8 @@ class NapariLutify(QWidget):
                 dock.hide()
             if hasattr(self, '_controls_dock') and self._controls_dock is not None:
                 self._controls_dock.hide()
+            if self._tools_bar is not None:
+                self._tools_bar.hide()
             if self._overlay_studio_dock is not None:
                 self._overlay_studio_dock.hide()
             if self._overlay_studio is not None and not self._overlay_studio_docked:
@@ -2024,6 +2110,8 @@ class NapariLutify(QWidget):
                 dock.show()
             if hasattr(self, '_controls_dock') and self._controls_dock is not None and snap.get('controls', True):
                 self._controls_dock.show()
+            if self._tools_bar is not None:
+                self._tools_bar.setVisible(bool(snap.get('tools_bar', True)))
             if self._overlay_studio_dock is not None and snap.get('studio_dock', False):
                 self._overlay_studio_dock.show()
             if self._overlay_studio is not None and not self._overlay_studio_docked and snap.get('studio_float', False):
@@ -2035,7 +2123,7 @@ class NapariLutify(QWidget):
             self.channel_bar.setVisible(bool(snap.get('channel_bar', False) and self._scene is not None and self._scene.images))
             self._qt_viewer.dims.setVisible(bool(snap.get('dims', True)))
             self.time_trace_panel.setVisible(bool(snap.get('trace', False)))
-        if hasattr(self, '_measurements'):
+        if self._measurements is not None:
             self._measurements.schedule()
 
     def _handle_immersive_pointer(self, obj, event):
@@ -2941,12 +3029,6 @@ class NapariLutify(QWidget):
             QToolButton#lutifyAppearanceIcon:hover {{ background: {btn_hover}; }}
             QToolButton#lutifyAppearanceIcon:focus {{ border: 1px solid {focus_hex}; }}
             QToolButton#lutifyAppearanceIcon::menu-indicator {{ image: none; width: 0px; height: 0px; }}
-            QFrame#lutifyToolbarSeparator {{
-                background: {sep_hex};
-                border: none;
-                max-height: 1px;
-                min-height: 1px;
-            }}
             QProgressBar#lutifyLoadProgress {{
                 background: transparent;
                 border: none;
@@ -2964,6 +3046,28 @@ class NapariLutify(QWidget):
                 background: {btn_hover};
             }}
         ''')
+        if self._tools_bar is not None:
+            self._tools_bar.setStyleSheet(f'''
+                QToolBar#napariLutifyToolbar {{
+                    background: {panel_bg};
+                    border: none;
+                    border-right: 1px solid {sep_hex};
+                    padding: 0px;
+                    margin: 0px;
+                    spacing: 0px;
+                }}
+                QScrollArea#lutifyVerticalToolbarScroll,
+                QScrollArea#lutifyVerticalToolbarScroll > QWidget,
+                QScrollArea#lutifyVerticalToolbarScroll > QWidget > QWidget,
+                QWidget#lutifyMeasurementTools {{
+                    background: {panel_bg};
+                    border: none;
+                    padding: 0px;
+                    margin: 0px;
+                }}
+            ''')
+        if self._tools_scroll is not None:
+            self._tools_scroll._sync_width()
         if self._overlay_studio is not None:
             self._overlay_studio.apply_theme(is_dark=is_dark)
         self._refresh_file_tree()
@@ -3747,8 +3851,22 @@ class NapariLutify(QWidget):
             emitter.disconnect(callback)
         active = self.viewer.layers.selection.active
         self.channel_controls.set_layers(())
-        self._qt_viewer._lutify_measurements = SuspendedMeasurements(self.viewer.layers, self._measurements)
-        self._measurements.close()
+        if self._measurements is not None:
+            self._qt_viewer._lutify_measurements = SuspendedMeasurements(self.viewer.layers, self._measurements)
+            self._measurements.close()
+            self._measurements = None
+        if self._tools_bar is not None:
+            try:
+                self._tools_bar.hide()
+                if self._main_window is not None:
+                    self._main_window.removeToolBar(self._tools_bar)
+                self._tools_bar.setParent(None)
+                self._tools_bar.deleteLater()
+            except RuntimeError:
+                pass
+            self._tools_bar = None
+        self._tools_scroll = None
+        self.measurement_tools = None
         self._montage.close()
         if getattr(self, '_orig_canvas_bgcolor', None) is not None:
             try:

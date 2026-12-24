@@ -21,6 +21,7 @@ from qtpy.QtTest import QTest
 from qtpy.QtWidgets import QApplication, QMenu
 
 from napari_lutify._export import (
+    FigureExportDialog,
     compose_publication_figure,
     draw_scale_bar_matplotlib,
     export_ome_tiff,
@@ -395,6 +396,107 @@ class OverlayStudioExportParityTests(unittest.TestCase):
                 expected_bg = 255 if canvas_bg == '#FFFFFF' else 0
                 self.assertEqual(int(frame[0, 0, 0]), expected_bg)
 
+    def test_figure_export_dialog_custom_labels_colors_and_pseudocolors(self):
+        from matplotlib.colors import to_hex
+        from napari.layers import Layer
+        from napari_lutify._reader import read_microscopy
+
+        viewer = Viewer(show=False)
+        self.addCleanup(viewer.close)
+        with TemporaryDirectory() as tmp:
+            tpath = Path(tmp) / 'export_edit.ome.tif'
+            _make_multichannel_tiff(tpath, frames=1, h=96, w=120, px_um=0.25, py_um=0.25)
+            layers = [Layer.create(d, opts, kind) for d, opts, kind in read_microscopy(str(tpath))]
+            # Simulate solo channel view (ch1 hidden in viewer) to verify Export still renders ch1 accurately
+            layers[0].colormap = 'green'
+            layers[1].colormap = 'red'
+            layers[1].visible = False
+            orig_cmaps = [l.colormap.name for l in layers]
+
+            cfg = BUILTIN_PRESETS['Lutify Default'].clone()
+            dlg = FigureExportDialog(layers, overlay_config=cfg)
+            self.addCleanup(dlg.close)
+            self.assertEqual(dlg.panel_table.rowCount(), 3)
+
+            # Edit top-left labels for ch0, ch1, and Merge
+            dlg.set_panel_label(0, 'GFP-Actin')
+            dlg.set_panel_label(1, 'Mito-RFP')
+            dlg.set_panel_label(2, 'Composite')
+            # Override pseudocolors: ch0 -> cyan, ch1 -> magenta
+            dlg.set_panel_colormap(0, 'cyan')
+            dlg.set_panel_colormap(1, 'magenta')
+            # Custom label color on Merge + adjust font size & label position
+            dlg.set_panel_label_color(2, '#facc15')
+            dlg.font_spin.setValue(18.0)
+            dlg.letters_combo.setCurrentIndex(0)  # None
+
+            fig = dlg._build_figure(dpi=96)
+            self.assertEqual(len(fig.axes), 3)
+            texts_by_ax = [[t.get_text() for t in ax.texts] for ax in fig.axes]
+            self.assertIn('GFP-Actin', texts_by_ax[0])
+            self.assertIn('Mito-RFP', texts_by_ax[1])
+            self.assertIn('Composite', texts_by_ax[2])
+            self.assertNotIn('488', texts_by_ax[0])
+            self.assertNotIn('561', texts_by_ax[1])
+            self.assertNotIn('Merge', texts_by_ax[2])
+
+            # Verify custom label color & updated font size on Composite panel
+            comp_artist = next(t for t in fig.axes[2].texts if t.get_text() == 'Composite')
+            self.assertEqual(to_hex(comp_artist.get_color()).lower(), '#facc15')
+            self.assertAlmostEqual(comp_artist.get_fontsize(), 18.0 * 0.75, places=2)
+
+            # Verify pseudocolor pixels: cyan panel has strong G & B (low R); magenta panel has strong R & B (low G)
+            im0 = np.asarray(fig.axes[0].images[0].get_array())
+            im1 = np.asarray(fig.axes[1].images[0].get_array())
+            im_merge = np.asarray(fig.axes[2].images[0].get_array())
+            self.assertGreater(int(im0[..., 2].max()), 150)
+            self.assertGreater(int(im0[..., 1].max()), 150)
+            self.assertLess(int(im0[..., 0].max()), 20)
+            self.assertGreater(int(im1[..., 0].max()), 150)
+            self.assertGreater(int(im1[..., 2].max()), 150)
+            self.assertLess(int(im1[..., 1].max()), 20)
+            # Merge reflects both cyan & magenta channels
+            self.assertGreater(int(im_merge[..., 0].max()), 150)
+            self.assertGreater(int(im_merge[..., 1].max()), 150)
+            self.assertGreater(int(im_merge[..., 2].max()), 150)
+
+            # Live viewer layers must remain completely untouched (non-destructive)
+            self.assertEqual([l.colormap.name for l in layers], orig_cmaps)
+
+            # Grayscale single panels mode keeps single channels gray while Merge stays colored
+            dlg.grayscale_channels_cb.setChecked(True)
+            fig_gs = dlg._build_figure(dpi=96)
+            gs0 = np.asarray(fig_gs.axes[0].images[0].get_array())
+            m_gs = np.asarray(fig_gs.axes[2].images[0].get_array())
+            np.testing.assert_array_equal(gs0[..., 0], gs0[..., 1])
+            np.testing.assert_array_equal(gs0[..., 1], gs0[..., 2])
+            self.assertFalse(np.array_equal(m_gs[..., 0], m_gs[..., 1]))
+            dlg.grayscale_channels_cb.setChecked(False)
+
+            # Clearing label text hides that panel's label cleanly
+            dlg.set_panel_label(0, '')
+            fig_hid = dlg._build_figure(dpi=96)
+            self.assertNotIn('GFP-Actin', [t.get_text() for t in fig_hid.axes[0].texts])
+            self.assertNotIn('488', [t.get_text() for t in fig_hid.axes[0].texts])
+
+            # Moving rows preserves edited labels & pseudocolors
+            dlg.panel_table.selectRow(1)
+            dlg._move_item(-1)
+            self.assertEqual(dlg._entries[0].label, 'Mito-RFP')
+            self.assertEqual(dlg._entries[0].colormap, 'magenta')
+
+            # Reset restores defaults
+            dlg._reset_panels()
+            self.assertEqual(dlg._entries[0].label, '561')
+            self.assertEqual(dlg._entries[0].colormap.name, 'red')
+
+            # Vector SVG export preserves custom top-left labels (disable text_outline for raw <text> XML)
+            dlg._overlay_config.channel_labels.text_outline = False
+            dlg.set_panel_label(0, 'Custom-SVG-Ch')
+            svg_out = Path(tmp) / 'custom_export.svg'
+            save_publication_figure(dlg._build_figure(dpi=120), svg_out, dpi=120)
+            self.assertIn('Custom-SVG-Ch', svg_out.read_text(encoding='utf-8', errors='ignore'))
+
 
 class OverlayStudioIntegrationTests(unittest.TestCase):
     """End-to-end GUI integration tests with live napari Viewer, Overlay Studio, and Immersive Mode."""
@@ -425,8 +527,9 @@ class OverlayStudioIntegrationTests(unittest.TestCase):
             b.open_paths([img_path])
             _flush_qt(140)
 
-            # 1. Verify toolbar stayed exact 6x2 (12 buttons) & gear menu expanded (§2 Entry 3)
+            # 1. Verify single-column vertical toolbar (12 buttons) & gear menu expanded (§2 Entry 3)
             self.assertEqual(len(overlay._ordered_tool_buttons), 12)
+            self.assertEqual(overlay._toolbar_columns, 1)
             gear_texts = [a.text() for a in overlay.menu.actions() if not a.isSeparator()]
             self.assertIn('Overlay Studio…', gear_texts)
             self.assertIn('Scale Bar…', gear_texts)
@@ -555,6 +658,7 @@ class OverlayStudioIntegrationTests(unittest.TestCase):
             self.assertTrue(b._running)
             self.assertFalse(dock.isVisible())
             self.assertFalse(b._controls_dock.isVisible())
+            self.assertFalse(b._tools_bar.isVisible())
             self.assertFalse(b.channel_bar.isVisible())
 
             # Moving pointer to bottom edge reveals floating channel bar
@@ -573,6 +677,7 @@ class OverlayStudioIntegrationTests(unittest.TestCase):
             self.assertFalse(b.immersive_mode)
             self.assertTrue(dock.isVisible())
             self.assertTrue(b._controls_dock.isVisible())
+            self.assertTrue(b._tools_bar.isVisible())
             self.assertTrue(b.channel_bar.isVisible())
 
             # 9. Project `.lutify` persistence round-trip of overlay_config
