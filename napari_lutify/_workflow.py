@@ -8,8 +8,10 @@ from datetime import datetime
 import hashlib
 import json
 from pathlib import Path
+import os
 import sqlite3
 import threading
+import uuid
 
 import numpy as np
 from qtpy.QtCore import QSignalBlocker, QThread, Qt, Signal
@@ -27,17 +29,22 @@ from ._roi_manager import export_measurement_rows
 from ._segmentation import analyze_particles, segment_plane_threshold
 
 
-WORKFLOW_ALGO_VERSION = '0.3.1'
+WORKFLOW_ALGO_VERSION = '0.3.2'
 
 WORKFLOW_STEP_TYPES = {
     'select_channel': 'Select Channel',
     'rolling_ball': 'Subtract Background (Rolling Ball)',
+    'roi_background': 'ROI Background Subtraction',
     'gaussian': 'Gaussian Blur',
     'median': 'Median Filter',
     'unsharp': 'Unsharp Mask',
     'hot_pixel': 'Hot Pixel Removal',
     'clahe': 'CLAHE Contrast',
     'projection': 'Intensity Projection',
+    'transform': 'Geometric Transform',
+    'math': 'Image Calculator / Ratio',
+    'drift_correction': 'Time-Series Drift Correction',
+    'channel_registration': 'Multi-Channel Registration',
     'photobleaching': 'Photobleaching Correction',
     'flatfield': 'Flat-Field Correction',
     'deconvolution': 'Richardson–Lucy Deconvolution',
@@ -45,6 +52,8 @@ WORKFLOW_STEP_TYPES = {
     'filter_objects': 'Filter Segmented Objects',
     'measure': 'Measure Objects / Channels',
 }
+
+_STACK_WIDE_STEPS = frozenset({'projection', 'photobleaching', 'drift_correction'})
 
 
 class ChannelSelectionError(ValueError):
@@ -128,6 +137,7 @@ class WorkflowDefinition:
     projection_axis: str = 'Z'           # 'Z' | 'T'
     projection_mode: str = 'none'        # 'none' | 'max' | 'mean' | 'min' | 'median'
     channel_map: dict[str, str] = field(default_factory=dict)
+    unsupported_steps: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -141,6 +151,7 @@ class WorkflowDefinition:
             'projection_mode': self.projection_mode,
             'channel_map': dict(self.channel_map),
             'steps': [s.to_dict() for s in self.steps],
+            'unsupported_steps': list(self.unsupported_steps),
         }
 
     @classmethod
@@ -156,6 +167,7 @@ class WorkflowDefinition:
             projection_axis=str(data.get('projection_axis', 'Z')),
             projection_mode=str(data.get('projection_mode', 'none')),
             channel_map=dict(data.get('channel_map') or {}),
+            unsupported_steps=list(data.get('unsupported_steps') or []),
         )
 
     def save(self, path: str | Path):
@@ -306,8 +318,8 @@ def _extract_series_slices(
     iter_axes = [ax for ax, vals in enumerate(axis_ranges) if vals is not None]
     iter_shapes = [len(axis_ranges[ax]) for ax in iter_axes]
 
-    results = []
-    combos = list(np.ndindex(*iter_shapes)) if iter_shapes else [()]
+    # Bounded streaming generator over slice combinations (Item 11: avoids loading entire stack into RAM)
+    combos = np.ndindex(*iter_shapes) if iter_shapes else iter(((),))
     for combo in combos:
         sel = [slice(None)] * ndim
         slice_info: dict[str, int | str] = {'T': '', 'Z': ''}
@@ -327,15 +339,98 @@ def _extract_series_slices(
 
         planes = []
         for ch in channels:
-            sub = np.asarray(ch.data[tuple(sel)])
+            ch_ndim = ch.data.ndim
+            ch_sel = tuple(sel) if ch_ndim == ndim else tuple(sel[-ch_ndim:])
+            sub = np.asarray(ch.data[ch_sel])
             if proj_axis_idx is not None and sub.ndim > 2:
-                # Project along remaining leading axis (axis 0 since all other leading axes were indexed out)
                 sub = intensity_projection_op(sub, axis=0, mode=workflow.projection_mode)
             while sub.ndim > 2:
                 sub = sub[0]
             planes.append((ch, sub))
-        results.append((slice_info, proj_desc, planes))
-    return results
+        yield (slice_info, proj_desc, planes)
+
+
+def _apply_stack_wide_workflow_steps(
+    channels: list[ChannelSpec],
+    workflow: WorkflowDefinition,
+    *,
+    context_label: str = '',
+) -> tuple[list[ChannelSpec], set[int], list[dict]]:
+    """Run stack-wide workflow steps (projection, photobleaching, drift_correction) BEFORE 2D slicing (Item 08)."""
+    if not channels:
+        return channels, set(), []
+    cur_channels = list(channels)
+    pre_applied: set[int] = set()
+    pre_logs: list[dict] = []
+    sel_idx = 0
+
+    for step_idx, step in enumerate(workflow.steps):
+        if not step.enabled:
+            continue
+        if step.step_type == 'select_channel':
+            spec, _src = resolve_channel_spec(
+                cur_channels, dict(step.params), channel_map=workflow.channel_map, context_label=context_label,
+            )
+            sel_idx = next((i for i, c in enumerate(cur_channels) if c.channel_id == spec.channel_id), 0)
+            continue
+        if step.step_type not in _STACK_WIDE_STEPS:
+            continue
+        target = cur_channels[sel_idx]
+        raw_arr = np.asarray(target.data)
+        if raw_arr.ndim <= 2:
+            continue
+        params = dict(step.params)
+        py_um = target.pixel_size_um[0] if target.pixel_size_um else None
+        res_stack, extra = execute_process_operation(
+            step.step_type, raw_arr, params, units=step.units, pixel_size_um=py_um,
+        )
+        new_axes = target.axis_labels
+        if step.step_type == 'projection' and res_stack.ndim == raw_arr.ndim - 1:
+            ax = int(params.get('axis', 0))
+            if ax < 0:
+                ax += raw_arr.ndim
+            new_axes = tuple(a for i, a in enumerate(target.axis_labels) if i != ax)
+            # Keep sibling channels aligned in dimensionality when projecting
+            updated = []
+            for i, ch in enumerate(cur_channels):
+                if i == sel_idx:
+                    updated.append(ChannelSpec(
+                        channel_id=ch.channel_id, name=ch.name, index=ch.index,
+                        data=res_stack, axis_labels=new_axes, pixel_size_um=ch.pixel_size_um,
+                        scene_index=ch.scene_index, scene_name=ch.scene_name,
+                        original_name=ch.original_name, wavelength=ch.wavelength, duplicate=ch.duplicate,
+                    ))
+                else:
+                    sib = np.asarray(ch.data)
+                    if sib.ndim == raw_arr.ndim:
+                        sib_res, _ = execute_process_operation(
+                            step.step_type, sib, params, units=step.units, pixel_size_um=py_um,
+                        )
+                        updated.append(ChannelSpec(
+                            channel_id=ch.channel_id, name=ch.name, index=ch.index,
+                            data=sib_res, axis_labels=new_axes, pixel_size_um=ch.pixel_size_um,
+                            scene_index=ch.scene_index, scene_name=ch.scene_name,
+                            original_name=ch.original_name, wavelength=ch.wavelength, duplicate=ch.duplicate,
+                        ))
+                    else:
+                        updated.append(ch)
+            cur_channels = updated
+        else:
+            cur_channels[sel_idx] = ChannelSpec(
+                channel_id=target.channel_id, name=target.name, index=target.index,
+                data=res_stack, axis_labels=new_axes, pixel_size_um=target.pixel_size_um,
+                scene_index=target.scene_index, scene_name=target.scene_name,
+                original_name=target.original_name, wavelength=target.wavelength, duplicate=target.duplicate,
+            )
+        pre_applied.add(step_idx)
+        pre_logs.append({
+            'step': step.step_type,
+            'scope': 'stack_pre_slice',
+            'channel': target.name,
+            'params': params,
+            'extra': extra,
+        })
+    return cur_channels, pre_applied, pre_logs
 
 
 def run_workflow_on_planes(
@@ -349,6 +444,8 @@ def run_workflow_on_planes(
     series_index: int = 0,
     slice_info: dict | None = None,
     projection: str = 'none',
+    pre_applied_step_indices: set[int] | None = None,
+    pre_applied_logs: list[dict] | None = None,
 ) -> dict:
     """Execute an ordered workflow on a set of named 2D channel planes with strict channel rules."""
     if not channel_planes:
@@ -383,13 +480,15 @@ def run_workflow_on_planes(
     current = planes_by_id[selected_spec.channel_id].copy()
     labels: np.ndarray | None = None
     measurements: list[dict] = []
-    effective_params: list[dict] = []
+    effective_params: list[dict] = list(pre_applied_logs or [])
+    processed_applied = bool(pre_applied_step_indices)
     py_um, px_um = pixel_size_um
     calibrated = bool(py_um and px_um and py_um > 0 and px_um > 0)
     unit_area = 'µm²' if calibrated else 'px²'
     unit_len = 'µm' if calibrated else 'px'
     sinfo = slice_info or {'T': '', 'Z': ''}
     ctx_label = f'{file_label} [{series_name}]' if file_label else series_name
+    skip_steps = pre_applied_step_indices or set()
 
     if not has_explicit_select:
         effective_params.append({
@@ -399,8 +498,8 @@ def run_workflow_on_planes(
             'channel_source': 'default_first',
         })
 
-    for step in workflow.steps:
-        if not step.enabled:
+    for step_idx, step in enumerate(workflow.steps):
+        if not step.enabled or step_idx in skip_steps:
             continue
         stype = step.step_type
         params = dict(step.params)
@@ -416,9 +515,19 @@ def run_workflow_on_planes(
                 'channel_source': channel_source,
             })
         elif stype in PROCESS_SPECS:
+            sec_data = None
+            if stype in ('math', 'channel_registration') and len(specs) > 1:
+                sec_name = params.get('secondary_channel')
+                if sec_name:
+                    sec_match = next((s for s in specs if s.name == sec_name), None)
+                    sec_data = planes_by_id[sec_match.channel_id] if sec_match is not None else None
+                if sec_data is None:
+                    other = next((s for s in specs if s.channel_id != selected_spec.channel_id), None)
+                    sec_data = planes_by_id[other.channel_id] if other is not None else None
             current, extra = execute_process_operation(
-                stype, current, params, units=step.units, pixel_size_um=py_um,
+                stype, current, params, units=step.units, pixel_size_um=py_um, secondary_data=sec_data,
             )
+            processed_applied = True
             effective_params.append({'step': stype, 'params': params, 'units': step.units, 'extra': extra})
         elif stype == 'threshold':
             labels = segment_plane_threshold(
@@ -453,15 +562,30 @@ def run_workflow_on_planes(
                                      'objects_kept': int(labels.max()) if labels is not None else 0})
         elif stype == 'measure':
             if labels is not None:
-                rows = analyze_particles(labels, name_planes, pixel_size_um=pixel_size_um) if labels.max() > 0 else []
+                meas_planes = list(name_planes)
+                if processed_applied:
+                    meas_planes.append((f'{selected_spec.name} [Processed]', current))
+                rows = analyze_particles(labels, meas_planes, pixel_size_um=pixel_size_um) if labels.max() > 0 else []
             else:
-                rows = [{
-                    'ID': 0,
-                    f'{selected_spec.name} Mean': float(np.nanmean(current.astype(np.float64))),
-                    f'{selected_spec.name} Max': float(np.nanmax(current.astype(np.float64))),
-                    **{f'{cname} Mean': float(np.nanmean(plane.astype(np.float64))) for cname, plane in name_planes},
-                    **{f'{cname} Max': float(np.nanmax(plane.astype(np.float64))) for cname, plane in name_planes},
-                }]
+                # Never overwrite processed selected-channel metrics with raw channel columns (Item 08)!
+                row_vals: dict = {'ID': 0}
+                for cname, plane in name_planes:
+                    raw_mean = float(np.nanmean(plane.astype(np.float64)))
+                    raw_max = float(np.nanmax(plane.astype(np.float64)))
+                    row_vals[f'{cname} Mean'] = raw_mean
+                    row_vals[f'{cname} Max'] = raw_max
+                    row_vals[f'{cname} Raw Mean'] = raw_mean
+                    row_vals[f'{cname} Raw Max'] = raw_max
+                proc_mean = float(np.nanmean(current.astype(np.float64)))
+                proc_max = float(np.nanmax(current.astype(np.float64)))
+                row_vals[f'{selected_spec.name} Mean'] = proc_mean
+                row_vals[f'{selected_spec.name} Max'] = proc_max
+                if processed_applied:
+                    row_vals[f'{selected_spec.name} Processed Mean'] = proc_mean
+                    row_vals[f'{selected_spec.name} Processed Max'] = proc_max
+                rows = [row_vals]
+            # Preserve ALL leading axis coordinates (P, T, Z, S, etc.) in every output row (Item 03)
+            extra_axes = {k: v for k, v in sinfo.items() if k not in ('T', 'Z')}
             for r in rows:
                 provenance = {
                     'source_id': source_id or file_label,
@@ -471,6 +595,7 @@ def run_workflow_on_planes(
                     'channel': selected_spec.name,
                     'channel_id': selected_spec.channel_id,
                     'channel_source': channel_source,
+                    **extra_axes,
                     'T': sinfo.get('T', ''),
                     'Z': sinfo.get('Z', ''),
                     'projection': projection,
@@ -541,21 +666,30 @@ def run_workflow_on_series(
     workflow: WorkflowDefinition,
     *,
     source_id: str | None = None,
+    cancel_check=None,
 ) -> dict:
     """Execute workflow across all selected frames/projections of one (file, series)."""
     fp = file_fingerprint(path)
     src_id = source_id or f"{path.resolve()}::{fp['quick_sha256'] if fp else 'unknown'}"
-    px_um = channels[0].pixel_size_um if channels else (None, None)
+    ctx_label = f'{path.name} [{series_name}]'
+    eff_channels, pre_applied, pre_logs = _apply_stack_wide_workflow_steps(
+        channels, workflow, context_label=ctx_label,
+    )
+    px_um = eff_channels[0].pixel_size_um if eff_channels else (None, None)
     all_rows: list[dict] = []
     all_params: list[dict] = []
     last_res = None
 
-    for slice_info, proj_desc, planes in _extract_series_slices(channels, workflow):
+    for slice_info, proj_desc, planes in _extract_series_slices(eff_channels, workflow):
+        if cancel_check is not None and cancel_check():
+            raise InterruptedError('Batch series cancelled')
         res = run_workflow_on_planes(
             planes, workflow, pixel_size_um=px_um,
             file_label=path.name, source_id=src_id,
             series_name=series_name, series_index=series_index,
             slice_info=slice_info, projection=proj_desc,
+            pre_applied_step_indices=pre_applied,
+            pre_applied_logs=pre_logs,
         )
         all_rows.extend(res['measurements'])
         all_params.append({
@@ -796,7 +930,10 @@ def run_batch_sync(
                 if progress_cb:
                     progress_cb(idx, len(files), fpath.name, f'Running {s_name}…')
                 try:
-                    res = run_workflow_on_series(resolved, s_idx, s_name, chs, workflow, source_id=src_id)
+                    res = run_workflow_on_series(
+                        resolved, s_idx, s_name, chs, workflow,
+                        source_id=src_id, cancel_check=cancel_check,
+                    )
                     store.commit_task(
                         task_key=tk, source_path=str(resolved), source_id=src_id,
                         series_index=s_idx, series_name=s_name, status='done',
@@ -806,6 +943,10 @@ def run_batch_sync(
                     done_count += 1
                     executed_now += 1
                     file_statuses.append(f"Done ({len(res['measurements'])} rows)")
+                except InterruptedError:
+                    cancelled = True
+                    file_statuses.append('Cancelled')
+                    break
                 except Exception as exc:
                     store.commit_task(
                         task_key=tk, source_path=str(resolved), source_id=src_id,
@@ -819,18 +960,48 @@ def run_batch_sync(
             if cancelled:
                 break
 
-        # Rebuild final outputs deterministically from ALL committed SQLite records
+        # Rebuild final outputs deterministically from ALL committed SQLite records.
+        # Protect prior complete summary tables on cancel (Item 11): write atomically via temp file
+        # and NEVER delete/overwrite complete batch_results.* when cancelled!
         all_rows, param_logs, failures = store.load_records_for_keys(ordered_keys)
-        if all_rows:
-            export_measurement_rows(output_dir / 'batch_results.xlsx', all_rows)
-            export_measurement_rows(output_dir / 'batch_results.csv', all_rows)
+
+        def _atomic_export_table(target: Path, rows_data: list[dict]):
+            tmp_t = target.with_name(f'{target.stem}.{uuid.uuid4().hex[:8]}.tmp{target.suffix}')
+            try:
+                export_measurement_rows(tmp_t, rows_data)
+                os.replace(tmp_t, target)
+            except Exception:
+                if tmp_t.exists():
+                    try:
+                        tmp_t.unlink()
+                    except OSError:
+                        pass
+                raise
+
+        if cancelled:
+            if all_rows:
+                _atomic_export_table(output_dir / 'batch_results_partial.xlsx', all_rows)
+                _atomic_export_table(output_dir / 'batch_results_partial.csv', all_rows)
         else:
-            # Write clean empty CSV header if zero rows so stale files never linger
-            for stale in (output_dir / 'batch_results.csv', output_dir / 'batch_results.xlsx'):
-                if stale.exists():
-                    stale.unlink()
+            if all_rows:
+                _atomic_export_table(output_dir / 'batch_results.xlsx', all_rows)
+                _atomic_export_table(output_dir / 'batch_results.csv', all_rows)
+                for partial_f in (output_dir / 'batch_results_partial.csv', output_dir / 'batch_results_partial.xlsx'):
+                    if partial_f.exists():
+                        partial_f.unlink()
+            else:
+                for stale in (output_dir / 'batch_results.csv', output_dir / 'batch_results.xlsx'):
+                    if stale.exists():
+                        stale.unlink()
+        log_payload = {
+            'cancelled': bool(cancelled),
+            'completed': done_count,
+            'skipped': skipped_count,
+            'failed': len(failures),
+            'records': param_logs,
+        } if cancelled else param_logs
         (output_dir / 'batch_params_log.json').write_text(
-            json.dumps(param_logs, indent=2, ensure_ascii=False), encoding='utf-8'
+            json.dumps(log_payload, indent=2, ensure_ascii=False), encoding='utf-8'
         )
         if failures:
             (output_dir / 'batch_errors.json').write_text(
@@ -876,6 +1047,7 @@ class HistoryManager:
 
     def to_workflow(self, name: str = 'Recorded Workflow') -> WorkflowDefinition:
         steps: list[WorkflowStep] = []
+        unsupported: list[dict] = []
         last_ch = None
         for entry in self.entries:
             ch = entry.get('channel')
@@ -885,7 +1057,14 @@ class HistoryManager:
             st = entry['step_type']
             if st in WORKFLOW_STEP_TYPES:
                 steps.append(WorkflowStep(st, dict(entry.get('params') or {}), units=entry.get('units', 'px')))
-        return WorkflowDefinition(name=name, steps=steps)
+            else:
+                unsupported.append({
+                    'step_type': st,
+                    'label': entry.get('label', st),
+                    'channel': ch or '',
+                    'reason': f'Step type {st!r} is not supported for automated workflow replay.',
+                })
+        return WorkflowDefinition(name=name, steps=steps, unsupported_steps=unsupported)
 
     def clear(self):
         self.entries.clear()

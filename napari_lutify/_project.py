@@ -233,6 +233,8 @@ def prune_unreferenced_assets(project_path: Path, assets_dir: Path):
 def _serialize_channel(layer: Image) -> dict:
     flags = _DISPLAY_FLAGS.get(layer, {})
     base_cm = _BASE_COLORMAPS.get(layer, layer.colormap)
+    px_meta = lutify_metadata(layer.metadata, 'pixel_size_um')
+    orig_px_meta = lutify_metadata(layer.metadata, 'original_pixel_size_um')
     return {
         'name': lutify_metadata(layer.metadata, 'name') or layer.name,
         'original_name': layer.metadata.get('channel_original_name'),
@@ -250,6 +252,10 @@ def _serialize_channel(layer: Image) -> dict:
         'scale': [float(v) for v in layer.scale],
         'translate': [float(v) for v in layer.translate],
         'units': [str(u) for u in layer.units],
+        'axis_labels': [str(a) for a in layer.axis_labels],
+        'pixel_size_um': [float(v) if v is not None else None for v in px_meta] if px_meta is not None else None,
+        'original_pixel_size_um': [float(v) if v is not None else None for v in orig_px_meta] if orig_px_meta is not None else None,
+        'calibration_source': lutify_metadata(layer.metadata, 'calibration_source'),
         'properties': lutify_metadata(layer.metadata, 'properties') or {},
         'sensor_max': lutify_metadata(layer.metadata, 'sensor_max'),
     }
@@ -316,8 +322,10 @@ def snapshot_project_state(browser, *, notes: str = '') -> dict:
         browser._capture_view()
 
     files_snapshot = []
+    skipped_in_memory_groups = []
     for key, group in browser._groups.items():
         if not group.path:
+            skipped_in_memory_groups.append(group.name)
             continue
         scenes_snapshot = {}
         for s_key, scene in group.scenes.items():
@@ -328,6 +336,7 @@ def snapshot_project_state(browser, *, notes: str = '') -> dict:
                     'step': list(view.step),
                     'order': list(view.order),
                     'ndisplay': int(view.ndisplay),
+                    'margins': [[float(x) for x in m] for m in view.margins] if getattr(view, 'margins', None) else None,
                     'center': [float(c) for c in view.center],
                     'zoom': float(view.zoom),
                     'angles': [float(a) for a in view.angles],
@@ -356,9 +365,19 @@ def snapshot_project_state(browser, *, notes: str = '') -> dict:
             'scenes': scenes_snapshot,
         })
 
+    # Preserve references to missing source files from a partial recovery so they are never silently dropped
+    loaded_paths = {os.path.normcase(os.path.abspath(f['path'])) for f in files_snapshot if f.get('path')}
+    preserved_missing = [
+        dict(entry)
+        for entry in (getattr(browser, '_preserved_missing_files', None) or [])
+        if entry.get('path') and os.path.normcase(os.path.abspath(entry['path'])) not in loaded_paths
+    ]
+
     return {
         'notes': notes,
         'files': files_snapshot,
+        'preserved_missing_files': preserved_missing,
+        'skipped_in_memory_groups': skipped_in_memory_groups,
         'measurements_config': browser.roi_model.config.to_dict(),
         'experimental_events': [ev.to_dict() for ev in browser.time_trace_panel.events],
         'operation_history': list(browser.history_manager.entries),
@@ -432,6 +451,8 @@ def write_project_snapshot(
             'is_current': bool(fentry['is_current']),
             'scenes': scenes_payload,
         })
+    for missing_entry in snapshot.get('preserved_missing_files', []):
+        files_payload.append(dict(missing_entry))
 
     if cancel_check is not None and cancel_check():
         cleanup_temp_files(assets_dir)
@@ -503,36 +524,108 @@ def save_project(
     )
 
 
-def resolve_project_files(manifest: dict, project_dir: Path, parent_widget=None) -> dict[str, str]:
-    """Resolve raw image paths from manifest, offering interactive relinking if files moved."""
-    resolved = {}
-    missing = []
+def file_fingerprint_matches(saved_fp: dict | None, candidate: str | Path) -> tuple[bool, str]:
+    """Compare a candidate file against a saved project fingerprint (size + quick_sha256)."""
+    if not saved_fp:
+        return True, ''
+    actual = file_fingerprint(candidate)
+    if actual is None:
+        return False, 'file unreadable'
+    saved_size = saved_fp.get('size')
+    saved_hash = saved_fp.get('quick_sha256')
+    if saved_size is not None and actual.get('size') != saved_size:
+        return False, f'size mismatch (saved {saved_size} B vs found {actual.get("size")} B)'
+    if saved_hash and actual.get('quick_sha256') != saved_hash:
+        return False, f'content hash mismatch (saved {saved_hash[:12]}… vs found {actual.get("quick_sha256", "")[:12]}…)'
+    return True, ''
+
+
+def resolve_project_files(
+    manifest: dict,
+    project_dir: Path,
+    parent_widget=None,
+    *,
+    verify_fingerprint: bool = True,
+    return_details: bool = False,
+):
+    """Resolve raw image paths from manifest, verifying fingerprints and prioritizing packed copies (Item 04)."""
+    resolved: dict[str, str] = {}
+    missing: list[str] = []
+    mismatches: dict[str, dict] = {}
+
     for entry in manifest.get('files', []):
         orig = entry.get('path', '')
+        packed_rel = entry.get('packed_relative_path')
         rel = entry.get('relative_path')
-        candidates = []
+        saved_fp = entry.get('fingerprint')
+        candidates: list[Path] = []
+        # For packed/migrated bundles, ALWAYS prefer the bundled copy first!
+        if packed_rel:
+            candidates.append((project_dir / packed_rel).resolve())
+        if rel:
+            candidates.append((project_dir / rel).resolve())
         if orig:
             candidates.append(Path(orig))
         if rel:
-            candidates.append((project_dir / rel).resolve())
             candidates.append((project_dir.parent / rel).resolve())
         if orig:
             candidates.append(project_dir / Path(orig).name)
-        found = next((str(c) for c in candidates if c.is_file()), None)
-        if found:
-            resolved[orig] = found
+
+        # Deduplicate preserving order
+        seen_cands: set[str] = set()
+        uniq_cands: list[Path] = []
+        for c in candidates:
+            key = os.path.normcase(str(c))
+            if key not in seen_cands:
+                seen_cands.add(key)
+                uniq_cands.append(c)
+
+        matched_path = None
+        first_mismatch = None
+        for c in uniq_cands:
+            if not c.is_file():
+                continue
+            if verify_fingerprint and saved_fp:
+                ok, reason = file_fingerprint_matches(saved_fp, c)
+                if ok:
+                    matched_path = str(c)
+                    break
+                if first_mismatch is None:
+                    first_mismatch = {
+                        'original_path': orig,
+                        'candidate_path': str(c),
+                        'saved_fingerprint': saved_fp,
+                        'actual_fingerprint': file_fingerprint(c),
+                        'reason': reason,
+                    }
+            else:
+                matched_path = str(c)
+                break
+
+        if matched_path:
+            resolved[orig] = matched_path
         else:
             missing.append(orig)
+            if first_mismatch is not None:
+                mismatches[orig] = first_mismatch
 
     if missing and parent_widget is not None:
-        dlg = RelinkFilesDialog(missing, parent=parent_widget)
+        dlg = RelinkFilesDialog(missing, mismatches=mismatches, parent=parent_widget)
         if dlg.exec() == QDialog.DialogCode.Accepted:
-            resolved.update(dlg.relinked_paths())
+            relinked = dlg.relinked_paths()
+            resolved.update(relinked)
+            missing = [m for m in missing if m not in relinked]
+            for k in relinked:
+                mismatches.pop(k, None)
+
+    manifest['_resolve_mismatches'] = mismatches
+    if return_details:
+        return resolved, missing, mismatches
     return resolved
 
 
 def pack_project(project_path: str | Path, output_zip: str | Path, *, include_raw_data: bool = False) -> Path:
-    """Bundle a .lutify project, its referenced assets, and optionally raw data into a zip archive."""
+    """Bundle a .lutify project, its referenced assets, and optionally raw data into a verified zip archive (Item 04)."""
     proj = Path(project_path)
     out = Path(output_zip)
     manifest = json.loads(proj.read_text(encoding='utf-8'))
@@ -543,20 +636,75 @@ def pack_project(project_path: str | Path, output_zip: str | Path, *, include_ra
     updated['assets_root'] = ''
     updated['assets_root_relative'] = proj.with_suffix('.lutify.assets').name
 
-    with zipfile.ZipFile(out, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
-        if include_raw_data:
-            for entry in updated.get('files', []):
-                raw_p = Path(entry.get('path', ''))
-                if raw_p.is_file():
-                    arc_raw = f'raw_data/{raw_p.name}'
-                    zf.write(raw_p, arc_raw)
-                    entry['relative_path'] = arc_raw
-        zf.writestr(proj.name, json.dumps(updated, indent=2, ensure_ascii=False))
-        if assets_dir.is_dir():
-            for fname in sorted(referenced):
-                asset = assets_dir / fname
-                if asset.is_file():
-                    zf.write(asset, f'{proj.with_suffix(".lutify.assets").name}/{fname}')
+    # Pre-check missing files & assign guaranteed unique archive paths for duplicate basenames
+    missing_items: list[str] = []
+    files_list = updated.get('files', [])
+    name_counts: dict[str, int] = {}
+    for entry in files_list:
+        raw_p = Path(entry.get('path', ''))
+        key = raw_p.name.casefold()
+        name_counts[key] = name_counts.get(key, 0) + 1
+
+    raw_plan: list[tuple[dict, Path, str]] = []
+    used_arc_names: set[str] = set()
+    if include_raw_data:
+        for idx, entry in enumerate(files_list):
+            raw_p = Path(entry.get('path', ''))
+            if not raw_p.is_file():
+                missing_items.append(f'Raw source missing: {raw_p}')
+                continue
+            if name_counts.get(raw_p.name.casefold(), 0) > 1:
+                arc_raw = f'raw_data/{idx:02d}_{raw_p.name}'
+            else:
+                arc_raw = f'raw_data/{raw_p.name}'
+            suffix_n = 1
+            while arc_raw.casefold() in used_arc_names:
+                arc_raw = f'raw_data/{idx:02d}_{suffix_n}_{raw_p.name}'
+                suffix_n += 1
+            used_arc_names.add(arc_raw.casefold())
+            raw_plan.append((entry, raw_p, arc_raw))
+
+    asset_plan: list[tuple[Path, str]] = []
+    if referenced:
+        for fname in sorted(referenced):
+            asset = assets_dir / fname
+            if not asset.is_file():
+                missing_items.append(f'Asset missing: {fname}')
+            else:
+                asset_plan.append((asset, f'{proj.with_suffix(".lutify.assets").name}/{fname}'))
+
+    if missing_items:
+        raise FileNotFoundError(
+            'Cannot pack incomplete project:\n• ' + '\n• '.join(missing_items)
+        )
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp_zip = out.with_name(f'{out.name}.{uuid.uuid4().hex[:8]}.tmp')
+    try:
+        with zipfile.ZipFile(tmp_zip, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            for entry, raw_p, arc_raw in raw_plan:
+                zf.write(raw_p, arc_raw)
+                entry['relative_path'] = arc_raw
+                entry['packed_relative_path'] = arc_raw
+                fp = file_fingerprint(raw_p)
+                if fp is not None:
+                    entry['fingerprint'] = fp
+            zf.writestr(proj.name, json.dumps(updated, indent=2, ensure_ascii=False))
+            for asset, arc_asset in asset_plan:
+                zf.write(asset, arc_asset)
+        # Integrity check: zero duplicate entries and readable ZIP central directory
+        with zipfile.ZipFile(tmp_zip, 'r') as zf_chk:
+            names = zf_chk.namelist()
+            if len(names) != len(set(names)):
+                raise RuntimeError('Archive integrity error: duplicate entry paths detected.')
+        os.replace(tmp_zip, out)
+    except Exception:
+        if tmp_zip.exists():
+            try:
+                tmp_zip.unlink()
+            except OSError:
+                pass
+        raise
     return out
 
 
@@ -565,28 +713,39 @@ def pack_project(project_path: str | Path, output_zip: str | Path, *, include_ra
 # ---------------------------------------------------------------------------
 
 class RelinkFilesDialog(QDialog):
-    """Prompt user to relocate raw ND2/TIFF files that moved on disk."""
+    """Prompt user to relocate raw ND2/TIFF files that moved or failed fingerprint identity verification."""
 
-    def __init__(self, missing_paths: list[str], parent=None):
+    def __init__(self, missing_paths: list[str], *, mismatches: dict[str, dict] | None = None, parent=None):
         super().__init__(parent)
-        self.setWindowTitle('Relink Missing Microscopy Files')
-        self.resize(680, 320)
+        self.setWindowTitle('Relink Missing or Modified Microscopy Files')
+        self.resize(740, 340)
         self._mapping: dict[str, str] = {}
+        mismatches = mismatches or {}
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel('Some original microscopy files could not be found at their saved paths. Select replacement files or a search folder:'))
+        layout.addWidget(QLabel(
+            'Some original microscopy files could not be found or changed content fingerprint.\n'
+            'Review differences and explicitly select the intended files:'
+        ))
 
-        self.table = QTableWidget(len(missing_paths), 3, self)
-        self.table.setHorizontalHeaderLabels(('Original Path', 'New Path', ''))
+        self.table = QTableWidget(len(missing_paths), 4, self)
+        self.table.setHorizontalHeaderLabels(('Original Path', 'Issue / Candidate', 'Selected Path', ''))
         self.table.verticalHeader().hide()
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         for row, orig in enumerate(missing_paths):
             self.table.setItem(row, 0, QTableWidgetItem(orig))
-            self.table.setItem(row, 1, QTableWidgetItem(''))
+            mm = mismatches.get(orig)
+            issue_txt = (
+                f"Fingerprint mismatch: {mm['reason']} ({mm['candidate_path']})"
+                if mm is not None else 'File not found'
+            )
+            self.table.setItem(row, 1, QTableWidgetItem(issue_txt))
+            self.table.setItem(row, 2, QTableWidgetItem(''))
             btn = QPushButton('Browse…')
             btn.clicked.connect(lambda _c=False, r=row, o=orig: self._browse_one(r, o))
-            self.table.setCellWidget(row, 2, btn)
+            self.table.setCellWidget(row, 3, btn)
         layout.addWidget(self.table, 1)
 
         row_btns = QHBoxLayout()
@@ -604,7 +763,7 @@ class RelinkFilesDialog(QDialog):
         path, _ = QFileDialog.getOpenFileName(self, f'Locate {Path(orig).name}', '', 'Microscopy Files (*.nd2 *.tif *.tiff);;All Files (*)')
         if path:
             self._mapping[orig] = path
-            self.table.item(row, 1).setText(path)
+            self.table.item(row, 2).setText(path)
 
     def _match_folder(self):
         folder = QFileDialog.getExistingDirectory(self, 'Select Folder Containing Raw Files')
@@ -616,7 +775,7 @@ class RelinkFilesDialog(QDialog):
             candidate = root / Path(orig).name
             if candidate.is_file():
                 self._mapping[orig] = str(candidate)
-                self.table.item(row, 1).setText(str(candidate))
+                self.table.item(row, 2).setText(str(candidate))
 
     def relinked_paths(self) -> dict[str, str]:
         return dict(self._mapping)

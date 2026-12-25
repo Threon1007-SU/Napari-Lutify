@@ -416,7 +416,7 @@ def compute_frame_list(start_frame: int, end_frame: int, step: int, total_frames
 
 
 def resolve_video_timestamps(ref_layer, n_t: int) -> tuple[np.ndarray, str, str, bool]:
-    """Return (times_array, time_unit, time_source, is_uneven) with explicit provenance."""
+    """Return (times_array, time_unit, time_source, is_uneven) with explicit monotonicity & provenance (Item 09)."""
     meta = getattr(ref_layer, 'metadata', {}) or {}
     raw_ts = lutify_metadata(meta, 'timestamps_s')
     if raw_ts is not None and len(raw_ts) >= n_t:
@@ -425,12 +425,14 @@ def resolve_video_timestamps(ref_layer, n_t: int) -> tuple[np.ndarray, str, str,
             src_fmt = str(lutify_metadata(meta, 'source_format') or '')
             source_lbl = 'ND2 timestamps' if 'nd2' in src_fmt.lower() else 'OME timestamps'
             uneven = False
-            if len(arr) > 2:
+            if len(arr) >= 2:
                 diffs = np.diff(arr)
-                pos = diffs[diffs > 0]
-                if len(pos) > 1:
-                    med = float(np.median(pos))
-                    if med > 0 and (float(np.max(pos) - np.min(pos)) / med) > 0.05:
+                if np.any(diffs <= 0):
+                    uneven = True
+                    source_lbl = f'{source_lbl} (non-monotonic)'
+                elif len(diffs) > 1:
+                    med = float(np.median(diffs))
+                    if med > 0 and (float(np.max(diffs) - np.min(diffs)) / med) > 0.05:
                         uneven = True
             return arr, 's', source_lbl, uneven
 
@@ -455,13 +457,15 @@ def compute_speed_label(
     fps: float,
     is_uneven: bool,
 ) -> str:
-    """Compute accurate playback speed multiplier (labeled as avg when dt is uneven)."""
+    """Compute accurate playback speed multiplier (blank on non-monotonic/duplicate timestamps, avg when uneven)."""
     if time_unit != 's' or len(frame_indices) < 2:
         return ''
     sel_t = np.asarray([times[i] for i in frame_indices if 0 <= i < len(times)], dtype=np.float64)
     if len(sel_t) < 2:
         return ''
     diffs = np.diff(sel_t)
+    if np.any(diffs <= 0):
+        return ''
     pos = diffs[diffs > 0]
     if len(pos) == 0:
         return ''
@@ -1223,7 +1227,7 @@ def _qimage_rgba_array(qimg: QImage) -> np.ndarray:
     if hasattr(ptr, 'setsize'):
         ptr.setsize(nbytes)
     raw = np.frombuffer(ptr, dtype=np.uint8, count=nbytes).reshape(h, bpl)
-    return np.ascontiguousarray(raw[:, :w * 4].reshape(h, w, 4))
+    return np.array(raw[:, :w * 4].reshape(h, w, 4), dtype=np.uint8, copy=True)
 
 
 @dataclass(frozen=True)

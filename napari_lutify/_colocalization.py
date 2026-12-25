@@ -147,20 +147,71 @@ def compute_colocalization_over_time(
     *,
     mask: np.ndarray | None = None,
     z_index: int | None = None,
+    axis_indices: dict[str, int] | None = None,
+    dims=None,
     use_costes: bool = True,
+    allow_static_reference: bool = False,
 ) -> dict:
-    """Compute Pearson r, Spearman rho, and Manders M1/M2 across every T frame."""
-    t_ax = _axis_index(layer_a, ('t', 'time'))
-    data_a = layer_a.data[0] if layer_a.multiscale else layer_a.data
-    n_t = int(data_a.shape[t_ax]) if t_ax is not None else 1
-    times, time_unit = get_frame_timestamps(layer_a, n_t)
+    """Compute Pearson r, Spearman rho, and Manders M1/M2 across valid paired T frames (Item 06).
+
+    Validates spatial alignment (shape, scale, translate) and frame counts up front.
+    Unpaired tail frames or TIFF missing pages are left as NaN rather than reusing the last frame.
+    """
+    from ._fluorescence import _contains_missing_plane
+    from ._plane_cache import resolve_layer_lead_indices
+    from ._reader import lutify_metadata
+
+    data_a = layer_a.data[0] if getattr(layer_a, 'multiscale', False) else layer_a.data
+    data_b = layer_b.data[0] if getattr(layer_b, 'multiscale', False) else layer_b.data
+    shape_a = data_a.shape[-3:-1] if getattr(layer_a, 'rgb', False) else data_a.shape[-2:]
+    shape_b = data_b.shape[-3:-1] if getattr(layer_b, 'rgb', False) else data_b.shape[-2:]
+    if tuple(int(s) for s in shape_a) != tuple(int(s) for s in shape_b):
+        raise ValueError(f'Colocalization spatial shape mismatch: {shape_a} vs {shape_b}.')
+    s_a = np.asarray(getattr(layer_a, 'scale', (1.0, 1.0)), dtype=float)[-2:]
+    s_b = np.asarray(getattr(layer_b, 'scale', (1.0, 1.0)), dtype=float)[-2:]
+    if not np.allclose(s_a, s_b, rtol=1e-4, atol=1e-9):
+        raise ValueError(f'Colocalization pixel calibration mismatch: {tuple(s_a)} vs {tuple(s_b)}.')
+    t_a = np.asarray(getattr(layer_a, 'translate', (0.0, 0.0)), dtype=float)[-2:]
+    t_b = np.asarray(getattr(layer_b, 'translate', (0.0, 0.0)), dtype=float)[-2:]
+    if not np.allclose(t_a, t_b, rtol=1e-4, atol=1e-6):
+        raise ValueError(f'Colocalization spatial origin/translate mismatch: {tuple(t_a)} vs {tuple(t_b)}.')
+
+    t_ax_a = _axis_index(layer_a, ('t', 'time'))
+    t_ax_b = _axis_index(layer_b, ('t', 'time'))
+    n_t_a = int(data_a.shape[t_ax_a]) if t_ax_a is not None else 1
+    n_t_b = int(data_b.shape[t_ax_b]) if t_ax_b is not None else 1
+    n_t = max(n_t_a, n_t_b)
+    times, time_unit = get_frame_timestamps(layer_a if n_t_a >= n_t_b else layer_b, n_t)
+
+    mp_a = lutify_metadata(getattr(layer_a, 'metadata', {}) or {}, 'missing_tiff_planes', ()) or ()
+    mp_b = lutify_metadata(getattr(layer_b, 'metadata', {}) or {}, 'missing_tiff_planes', ()) or ()
+
     pearson_arr = np.full(n_t, np.nan)
     m1_arr = np.full(n_t, np.nan)
     m2_arr = np.full(n_t, np.nan)
     spearman_arr = np.full(n_t, np.nan)
+    missing_reasons: dict[int, str] = {}
+
     for t in range(n_t):
-        pa = extract_2d_plane(layer_a, t_index=t, z_index=z_index)
-        pb = extract_2d_plane(layer_b, t_index=t, z_index=z_index)
+        a_in_range = (t < n_t_a) or (allow_static_reference and n_t_a == 1)
+        b_in_range = (t < n_t_b) or (allow_static_reference and n_t_b == 1)
+        if not a_in_range or not b_in_range:
+            missing_reasons[t] = 'unpaired_frame'
+            continue
+        ta_idx = t if t < n_t_a else 0
+        tb_idx = t if t < n_t_b else 0
+        if mp_a:
+            lead_a, _ = resolve_layer_lead_indices(layer_a, t_index=ta_idx, z_index=z_index, axis_indices=axis_indices, dims=dims)
+            if _contains_missing_plane(mp_a, lead_a, tuple(int(s) for s in data_a.shape)):
+                missing_reasons[t] = 'missing_page_a'
+                continue
+        if mp_b:
+            lead_b, _ = resolve_layer_lead_indices(layer_b, t_index=tb_idx, z_index=z_index, axis_indices=axis_indices, dims=dims)
+            if _contains_missing_plane(mp_b, lead_b, tuple(int(s) for s in data_b.shape)):
+                missing_reasons[t] = 'missing_page_b'
+                continue
+        pa = extract_2d_plane(layer_a, t_index=ta_idx, z_index=z_index, axis_indices=axis_indices, dims=dims)
+        pb = extract_2d_plane(layer_b, t_index=tb_idx, z_index=z_index, axis_indices=axis_indices, dims=dims)
         res = compute_colocalization(pa, pb, mask=mask, use_costes=use_costes)
         pearson_arr[t] = res['pearson_r']
         spearman_arr[t] = res['spearman_r']
@@ -174,6 +225,9 @@ def compute_colocalization_over_time(
         'spearman_r': spearman_arr,
         'manders_m1': m1_arr,
         'manders_m2': m2_arr,
+        'n_frames_a': n_t_a,
+        'n_frames_b': n_t_b,
+        'missing_reasons': missing_reasons,
     }
 
 

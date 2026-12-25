@@ -77,14 +77,25 @@ def slice_crop_lazy(data, crop_bounds_yx: tuple[int, int, int, int]):
     return np.asarray(sliced).copy()
 
 
-def derived_layer_geometry(source_layer, result_ndim: int, *, crop_bounds_yx=None, collapsed_axis: int | None = None) -> dict:
+def derived_layer_geometry(
+    source_layer,
+    result_ndim: int,
+    *,
+    crop_bounds_yx=None,
+    collapsed_axis: int | None = None,
+) -> dict:
     """Propagate axis names, scale, translate, units, and affine safely to any derived child layer."""
     if crop_bounds_yx is not None and result_ndim == source_layer.ndim:
         return cropped_layer_geometry(source_layer, crop_bounds_yx)
 
-    ndim = source_layer.ndim
-    if collapsed_axis is not None and 0 <= collapsed_axis < ndim and result_ndim == ndim - 1:
-        keep = [i for i in range(ndim) if i != collapsed_axis]
+    ndim = int(source_layer.ndim)
+    eff_collapsed = collapsed_axis
+    if eff_collapsed is not None:
+        eff_collapsed = int(eff_collapsed)
+        if eff_collapsed < 0:
+            eff_collapsed += ndim
+    if eff_collapsed is not None and 0 <= eff_collapsed < ndim and result_ndim == ndim - 1:
+        keep = [i for i in range(ndim) if i != eff_collapsed]
     elif result_ndim <= ndim:
         keep = list(range(ndim - result_ndim, ndim))
     else:

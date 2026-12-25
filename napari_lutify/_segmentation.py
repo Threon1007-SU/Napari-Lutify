@@ -24,7 +24,7 @@ from skimage.segmentation import watershed
 
 from ._display_tools import _layer_pixel_size_um, extract_2d_plane
 from ._lut_controls import channel_presentation
-from ._roi_manager import export_measurement_rows
+from ._roi_manager import compute_physical_region_morphology, export_measurement_rows
 
 
 THRESHOLD_METHODS = ('Otsu', 'Manual', 'Triangle', 'Li', 'Yen', 'Local (Gaussian)', 'Local (Sauvola)')
@@ -37,18 +37,20 @@ THRESHOLD_METHODS = ('Otsu', 'Manual', 'Triangle', 'Li', 'Yen', 'Local (Gaussian
 def compute_auto_threshold(plane: np.ndarray, method: str = 'Otsu') -> float:
     arr = np.asarray(plane, dtype=np.float64)
     fin = arr[np.isfinite(arr)]
+    m = str(method or '').strip().lower()
+    if m not in ('otsu', 'triangle', 'li', 'yen'):
+        raise ValueError(
+            f'Unknown auto threshold method {method!r}. Expected one of: Otsu, Triangle, Li, Yen.'
+        )
     if fin.size == 0 or fin.min() == fin.max():
         return float(fin.min()) if fin.size else 0.0
-    m = method.lower()
     if m == 'otsu':
         return float(threshold_otsu(fin))
     if m == 'triangle':
         return float(threshold_triangle(fin))
     if m == 'li':
         return float(threshold_li(fin))
-    if m == 'yen':
-        return float(threshold_yen(fin))
-    return float(np.median(fin))
+    return float(threshold_yen(fin))
 
 
 def segment_plane_threshold(
@@ -67,22 +69,34 @@ def segment_plane_threshold(
     separate_touching: bool = False,
     min_peak_dist: int = 5,
 ) -> np.ndarray:
-    """Segment a 2D plane into an int32 instance Labels array."""
+    """Segment a 2D plane into an int32 instance Labels array.
+
+    Auto-threshold methods return an empty label array on constant/blank inputs (Item 10),
+    and reject unrecognized method names instead of falling back to median (Item 08).
+    """
     arr = np.asarray(plane, dtype=np.float64)
     if arr.ndim == 3:
         arr = arr[..., :3].mean(axis=-1)
-    m = method.lower()
-    if 'local (sauvola)' in m:
+    m = str(method or '').strip().lower()
+    fin = arr[np.isfinite(arr)]
+    if m != 'manual':
+        if m not in ('otsu', 'triangle', 'li', 'yen', 'local (gaussian)', 'local (sauvola)'):
+            raise ValueError(f'Unknown threshold method: {method!r}.')
+        # Zero dynamic range (blank / constant image) -> return empty mask in auto mode (Item 10)!
+        if fin.size == 0 or float(fin.min()) == float(fin.max()):
+            return np.zeros(arr.shape, dtype=np.int32)
+
+    if m == 'local (sauvola)':
         bs = max(3, int(block_size) | 1)
         thresh_map = threshold_sauvola(arr, window_size=bs)
         binary = arr >= thresh_map
-    elif 'local (gaussian)' in m:
+    elif m == 'local (gaussian)':
         bs = max(3, int(block_size) | 1)
         thresh_map = threshold_local(arr, block_size=bs, method='gaussian')
         binary = arr >= thresh_map
     else:
         lo = compute_auto_threshold(arr, method) if (lower is None and m != 'manual') else float(lower or 0.0)
-        hi = float(upper) if upper is not None else float(np.nanmax(arr))
+        hi = float(upper) if upper is not None else (float(fin.max()) if fin.size else 0.0)
         binary = (arr >= lo) & (arr <= hi)
 
     if fill_holes:
@@ -126,11 +140,25 @@ class ThresholdDialog(QDialog):
     preview_cleared = Signal()
     labels_requested = Signal(object, np.ndarray, str, bool)  # (source_layer, labels_arr, name, add_to_rois)
 
-    def __init__(self, layers: list, *, current_t: int | None = None, current_z: int | None = None, parent=None):
+    def __init__(
+        self,
+        layers: list,
+        *,
+        current_t: int | None = None,
+        current_z: int | None = None,
+        axis_indices: dict[str, int] | None = None,
+        layer_steps: dict | None = None,
+        dims=None,
+        parent=None,
+    ):
         super().__init__(parent)
         self.layers = list(layers)
         self._current_t = current_t
         self._current_z = current_z
+        self._axis_indices = dict(axis_indices or {})
+        self._layer_steps = dict(layer_steps or {})
+        self._dims = dims
+        self.last_params: dict | None = None
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self._update_preview)
@@ -239,7 +267,15 @@ class ThresholdDialog(QDialog):
 
     def _current_plane(self) -> tuple[object, np.ndarray]:
         layer = self.source_combo.currentData()
-        plane = extract_2d_plane(layer, t_index=self._current_t, z_index=self._current_z)
+        step_ov = self._layer_steps.get(layer) if layer in self._layer_steps else self._layer_steps.get(id(layer))
+        plane = extract_2d_plane(
+            layer,
+            t_index=self._current_t,
+            z_index=self._current_z,
+            axis_indices=self._axis_indices,
+            step_override=step_ov,
+            dims=self._dims,
+        )
         if layer.rgb and plane.ndim == 3:
             plane = plane[..., :3].mean(axis=-1)
         return layer, plane
@@ -355,6 +391,7 @@ class ThresholdDialog(QDialog):
         else:
             _, plane = self._current_plane()
             out = segment_plane_threshold(plane, **kwargs)
+        self.last_params = {k: v for k, v in kwargs.items() if k != 'pixel_size_um'}
         ch_name = channel_presentation(layer)[0]
         self.labels_requested.emit(layer, out, f'{ch_name} - {kwargs["method"]} Labels', self.add_rois_cb.isChecked())
         self.accept()
@@ -379,45 +416,44 @@ def analyze_particles(
     min_circularity: float = 0.0,
     max_aspect_ratio: float = 0.0,
 ) -> list[dict]:
-    """Quantify every labeled object's morphology and multi-channel fluorescence."""
+    """Quantify every labeled object's physical-space morphology and multi-channel fluorescence (Item 10)."""
     lbl = np.asarray(labels_2d, dtype=np.int32)
     py, px = pixel_size_um
     calibrated = bool(py and px and py > 0 and px > 0)
     px_area = (float(py) * float(px)) if calibrated else 1.0
-    len_scale = math.sqrt(px_area) if calibrated else 1.0
     area_col = 'Area (µm²)' if calibrated else 'Area (px²)'
     perim_col = 'Perimeter (µm)' if calibrated else 'Perimeter (px)'
 
     rows = []
     for rp in regionprops(lbl):
-        area = rp.area * px_area
-        perim_px = float(rp.perimeter)
-        circ = min(1.0, (4.0 * math.pi * rp.area / (perim_px ** 2)) if perim_px > 0 else 0.0)
-        major = float(rp.axis_major_length)
-        minor = float(rp.axis_minor_length)
-        ar = (major / minor) if minor > 0 else 1.0
+        mask = lbl == rp.label
+        morph = compute_physical_region_morphology(mask, pixel_size_um)
+        area = morph['area']
+        circ = morph['circularity']
+        ar = morph['aspect_ratio']
         if min_area > 0 and area < min_area:
             continue
         if max_area > 0 and area > max_area:
             continue
         if min_circularity > 0 and circ < min_circularity:
             continue
-        if max_aspect_ratio > 0 and ar > max_aspect_ratio:
+        if max_aspect_ratio > 0 and np.isfinite(ar) and ar > max_aspect_ratio:
             continue
 
-        cy, cx = rp.centroid
         row = {
             'ID': int(rp.label),
+            'N Pixels': morph['n_pixels'],
             area_col: area,
-            perim_col: perim_px * len_scale,
+            perim_col: morph['perimeter'],
             'Circularity': circ,
-            'Solidity': float(rp.solidity),
+            'Solidity': morph['solidity'],
             'Aspect Ratio': ar,
-            'Feret': float(rp.feret_diameter_max) * len_scale,
-            'Centroid Y': float(cy),
-            'Centroid X': float(cx),
+            'Major Axis': morph['major_axis'],
+            'Minor Axis': morph['minor_axis'],
+            'Feret': morph['feret'],
+            'Centroid Y': morph['centroid_y_px'],
+            'Centroid X': morph['centroid_x_px'],
         }
-        mask = lbl == rp.label
         for ch_name, plane in channel_planes:
             arr = np.asarray(plane, dtype=np.float64)
             if arr.ndim == 3:
@@ -426,9 +462,12 @@ def analyze_particles(
                 vals = arr[mask]
                 fin = vals[np.isfinite(vals)]
                 if fin.size:
-                    row[f'{ch_name} Mean'] = float(fin.mean())
+                    mean_v = float(fin.mean())
+                    row[f'{ch_name} Mean'] = mean_v
                     row[f'{ch_name} Max'] = float(fin.max())
-                    row[f'{ch_name} IntDen'] = float(fin.sum())
+                    # Unified IntDen (area-weighted integral) & RawIntDen (pixel sum) matching ROI Manager (Item 10)
+                    row[f'{ch_name} RawIntDen'] = float(fin.sum())
+                    row[f'{ch_name} IntDen'] = mean_v * (fin.size * px_area)
         rows.append(row)
     return rows
 
@@ -687,11 +726,25 @@ def register_segmentation_backend(backend: SegmentationBackend):
 class ModelSegmentationDialog(QDialog):
     """Unified launcher for Cellpose, StarDist, SAM, and custom PyTorch/ONNX models."""
 
-    def __init__(self, layers: list, *, current_t: int | None = None, current_z: int | None = None, parent=None):
+    def __init__(
+        self,
+        layers: list,
+        *,
+        current_t: int | None = None,
+        current_z: int | None = None,
+        axis_indices: dict[str, int] | None = None,
+        layer_steps: dict | None = None,
+        dims=None,
+        parent=None,
+    ):
         super().__init__(parent)
         self.layers = list(layers)
         self._current_t = current_t
         self._current_z = current_z
+        self._axis_indices = dict(axis_indices or {})
+        self._layer_steps = dict(layer_steps or {})
+        self._dims = dims
+        self.last_params: dict | None = None
         self.result_labels: np.ndarray | None = None
         self.result_layer = None
         self.result_name = ''

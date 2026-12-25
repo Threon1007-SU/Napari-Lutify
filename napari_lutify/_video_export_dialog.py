@@ -457,6 +457,51 @@ class _BatchVideoWorker(QObject):
         self.all_done.emit(report)
 
 
+_BATCH_INHERIT = object()
+
+
+def deduplicate_batch_video_paths(
+    groups: list[dict],
+    out_dir: Path,
+    container: str,
+) -> list[tuple[dict, Path, bool]]:
+    """Assign collision-free output paths for a video batch (e.g. sample.nd2 vs sample.ome.tif) (Item 05)."""
+    def _stem_and_ext_tag(raw_name: str) -> tuple[str, str]:
+        low = raw_name.lower()
+        if low.endswith('.ome.tiff'):
+            return raw_name[:-9], 'ome_tiff'
+        if low.endswith('.ome.tif'):
+            return raw_name[:-8], 'ome_tif'
+        p = Path(raw_name)
+        ext_tag = p.suffix.lstrip('.').replace('.', '_')
+        return p.stem, ext_tag
+
+    stems = [_stem_and_ext_tag(str(g['name'])) for g in groups]
+    counts: dict[str, int] = {}
+    for stem, _tag in stems:
+        k = stem.casefold()
+        counts[k] = counts.get(k, 0) + 1
+
+    used: set[str] = set()
+    plan: list[tuple[dict, Path, bool]] = []
+    for grp, (stem, ext_tag) in zip(groups, stems):
+        was_renamed = False
+        if counts.get(stem.casefold(), 0) > 1 and ext_tag:
+            cand_stem = f'{stem}_{ext_tag}'
+            was_renamed = True
+        else:
+            cand_stem = stem
+        out_path = out_dir / f'{cand_stem}.{container}'
+        idx = 1
+        while str(out_path).casefold() in used:
+            out_path = out_dir / f'{cand_stem}_{idx:03d}.{container}'
+            idx += 1
+            was_renamed = True
+        used.add(str(out_path).casefold())
+        plan.append((grp, out_path, was_renamed))
+    return plan
+
+
 class BatchVideoExportDialog(QDialog):
     """Batch export multiple open microscopy files using the current video export configuration (P2)."""
 
@@ -538,39 +583,51 @@ class BatchVideoExportDialog(QDialog):
         if folder:
             self.set_output_dir(folder)
 
+    def plan_batch_jobs(
+        self,
+        output_dir: Path | None = None,
+    ) -> tuple[list[tuple[str, Path, VideoExportSnapshot]], list[tuple[str, str]], list[tuple[str, Path]]]:
+        """Build preflight batch jobs with unique output paths and explicit skipped-task reasons (Item 05)."""
+        target_dir = Path(output_dir) if output_dir is not None else self._out_dir
+        if target_dir is None:
+            return [], [], []
+        selected: list[dict] = []
+        for i in range(self.file_list.count()):
+            item = self.file_list.item(i)
+            if item.checkState() == Qt.CheckState.Checked:
+                selected.append(item.data(Qt.ItemDataRole.UserRole))
+        path_plan = deduplicate_batch_video_paths(selected, target_dir, self._container)
+        jobs: list[tuple[str, Path, VideoExportSnapshot]] = []
+        skipped: list[tuple[str, str]] = []
+        renamed: list[tuple[str, Path]] = []
+        for grp, out_path, was_renamed in path_plan:
+            if was_renamed:
+                renamed.append((grp['name'], out_path))
+            try:
+                snap = self._snapshot_builder(grp)
+                jobs.append((grp['name'], out_path, snap))
+            except Exception as exc:
+                skipped.append((grp['name'], str(exc)))
+        return jobs, skipped, renamed
+
     def _start_batch(self):
         if self._out_dir is None:
             self._choose_dir()
             if self._out_dir is None:
                 return
         self._out_dir.mkdir(parents=True, exist_ok=True)
-        jobs: list[tuple[str, Path, VideoExportSnapshot]] = []
-        for i in range(self.file_list.count()):
-            item = self.file_list.item(i)
-            if item.checkState() != Qt.CheckState.Checked:
-                continue
-            grp = item.data(Qt.ItemDataRole.UserRole)
-            raw_name = str(grp['name'])
-            low_name = raw_name.lower()
-            if low_name.endswith('.ome.tiff'):
-                stem = raw_name[:-9]
-            elif low_name.endswith('.ome.tif'):
-                stem = raw_name[:-8]
-            else:
-                stem = Path(raw_name).stem
-            out_path = self._out_dir / f'{stem}.{self._container}'
-            try:
-                snap = self._snapshot_builder(grp)
-                jobs.append((grp['name'], out_path, snap))
-            except Exception as exc:
-                self.log_box.append(f'[SKIP] {grp["name"]}: {exc}')
+        jobs, skipped, renamed = self.plan_batch_jobs(self._out_dir)
+        self.log_box.clear()
+        for name, out_p in renamed:
+            self.log_box.append(f'[RENAMED] {name} → {out_p.name} (stem collision avoided)')
+        for name, reason in skipped:
+            self.log_box.append(f'[SKIP] {name}: {reason}')
         if not jobs:
             QMessageBox.warning(self, 'Batch Export', 'No valid files selected for batch video export.')
             return
 
         self._cancel_event.clear()
         self.run_btn.setEnabled(False)
-        self.log_box.clear()
         self._thread = QThread(self)
         self._worker = _BatchVideoWorker(jobs, self._cancel_event)
         self._worker.moveToThread(self._thread)
@@ -1273,7 +1330,8 @@ class VideoExportDialog(QDialog):
         *,
         layers: list | None = None,
         rois: list | None = None,
-        trace_snapshot: dict | None = None,
+        trace_snapshot=_BATCH_INHERIT,
+        z_index=_BATCH_INHERIT,
         start_frame: int | None = None,
         end_frame: int | None = None,
         layout_mode_override: str | None = None,
@@ -1282,6 +1340,7 @@ class VideoExportDialog(QDialog):
         use_layers = list(layers) if layers is not None else self.layers
         use_rois = list(rois) if rois is not None else self.rois
         t_ax = _axis_index(use_layers[0], ('t', 'time'))
+        z_ax = _axis_index(use_layers[0], ('z', 'depth'))
         d0 = use_layers[0].data[0] if getattr(use_layers[0], 'multiscale', False) else use_layers[0].data
         n_t = int(d0.shape[t_ax]) if t_ax is not None else 1
 
@@ -1290,10 +1349,25 @@ class VideoExportDialog(QDialog):
         sf = max(0, min(sf, n_t - 1))
         ef = max(sf, min(ef, n_t - 1))
 
-        tr = trace_snapshot if trace_snapshot is not None else (self.trace_snapshot if self.trace_cb.isChecked() else None)
+        # Strictly distinguish inherit vs explicit None vs per-file trace (Item 05)
+        if trace_snapshot is _BATCH_INHERIT:
+            tr = self.trace_snapshot if self.trace_cb.isChecked() else None
+        else:
+            tr = trace_snapshot if (trace_snapshot is not None and self.trace_cb.isChecked()) else None
         if tr is not None and not self.events_cb.isChecked():
             tr = dict(tr)
             tr['events'] = []
+
+        # Strictly resolve Z per target file (never leak File A's Z=3 onto a 2D or shorter File B!)
+        if z_index is _BATCH_INHERIT:
+            eff_z = self._current_z
+        else:
+            eff_z = z_index
+        if z_ax is None:
+            eff_z = None
+        elif eff_z is not None:
+            z_size = int(d0.shape[z_ax])
+            eff_z = max(0, min(int(eff_z), max(0, z_size - 1)))
 
         layout_mode = layout_mode_override or str(self.layout_combo.currentData() or 'merge')
         crop = crop_override if crop_override is not None else self._current_crop(use_layers[0])
@@ -1306,8 +1380,8 @@ class VideoExportDialog(QDialog):
             end_frame=ef,
             step=int(self.step_spin.value()),
             fps=float(self.fps_spin.value()),
-            z_index=self._current_z,
-            dims=(self._viewer.dims if self._viewer is not None else None),
+            z_index=eff_z,
+            dims=(self._viewer.dims if (self._viewer is not None and layers is None) else None),
             layout_mode=layout_mode,
             crop=crop,
             resolution=self._current_resolution_spec(),
@@ -1611,35 +1685,74 @@ class VideoExportDialog(QDialog):
     # Batch Export Open Files (P2)
     # ------------------------------------------------------------------
 
+    def build_batch_snapshot_for_group(self, grp: dict) -> VideoExportSnapshot:
+        """Build an isolated per-file VideoExportSnapshot without cross-file curve, Z, or channel leakage (Item 05)."""
+        g_layers = list(grp['layers'])
+        if not g_layers:
+            raise ValueError(f'{grp.get("name", "File")} has no image layers.')
+        t_ax = _axis_index(g_layers[0], ('t', 'time'))
+        z_ax = _axis_index(g_layers[0], ('z', 'depth'))
+        d0 = g_layers[0].data[0] if getattr(g_layers[0], 'multiscale', False) else g_layers[0].data
+        n_t = int(d0.shape[t_ax]) if t_ax is not None else 1
+        raw_h, raw_w = int(d0.shape[-2]), int(d0.shape[-1])
+        cur_mode = str(self.layout_combo.currentData() or 'merge')
+
+        # Strict channel matching for single-channel batch export (never clamp missing index to last channel!)
+        if cur_mode.startswith('channel_id:'):
+            src_layer_id = int(cur_mode.split(':', 1)[1])
+            src_idx = next((i for i, l in enumerate(self.layers) if id(l) == src_layer_id), None)
+            src_layer = self.layers[src_idx] if src_idx is not None else None
+            src_name = channel_presentation(src_layer)[0] if src_layer is not None else ''
+            matched_layer = None
+            if src_name:
+                by_name = [l for l in g_layers if channel_presentation(l)[0] == src_name]
+                if len(by_name) == 1:
+                    matched_layer = by_name[0]
+            if matched_layer is None and src_idx is not None and 0 <= src_idx < len(g_layers):
+                # Only allow index match if target doesn't carry a conflicting explicit channel identity
+                cand = g_layers[src_idx]
+                cand_name = channel_presentation(cand)[0]
+                if not src_name or cand_name == src_name or cand_name.lower().startswith(('channel', 'ch')):
+                    matched_layer = cand
+            if matched_layer is None:
+                raise ValueError(
+                    f"Channel '{src_name or src_idx}' not found in '{grp.get('name', 'file')}' "
+                    f"(available: {[channel_presentation(l)[0] for l in g_layers]})."
+                )
+            cur_mode = f'channel_id:{id(matched_layer)}'
+
+        # Per-file Z index: use group's own saved z_index (never blindly inherit File A's Z=3!)
+        grp_z = grp.get('z_index', None)
+        if z_ax is None:
+            grp_z = None
+        elif grp_z is None:
+            grp_z = 0
+        else:
+            z_size = int(d0.shape[z_ax])
+            if int(grp_z) < 0 or int(grp_z) >= z_size:
+                raise ValueError(
+                    f"Requested Z={grp_z} is out of range for '{grp.get('name', 'file')}' (Z size={z_size})."
+                )
+
+        # Per-file trace snapshot: explicitly None unless THIS group carries its own curve (never leak File A's curve!)
+        grp_trace = grp.get('trace_snapshot', None)
+        return self.build_snapshot(
+            layers=g_layers,
+            rois=grp.get('rois') or [],
+            trace_snapshot=grp_trace,
+            z_index=grp_z,
+            start_frame=0,
+            end_frame=max(0, n_t - 1),
+            layout_mode_override=cur_mode,
+            crop_override=CropRegion('full', 0, raw_h, 0, raw_w),
+        )
+
     def _open_batch_export(self):
         if not self._open_groups:
             return
         cont = str(self.format_combo.currentData() or 'mp4')
-
-        def _build_for_group(grp: dict) -> VideoExportSnapshot:
-            g_layers = grp['layers']
-            t_ax = _axis_index(g_layers[0], ('t', 'time'))
-            d0 = g_layers[0].data[0] if getattr(g_layers[0], 'multiscale', False) else g_layers[0].data
-            n_t = int(d0.shape[t_ax]) if t_ax is not None else 1
-            raw_h, raw_w = int(d0.shape[-2]), int(d0.shape[-1])
-            cur_mode = str(self.layout_combo.currentData() or 'merge')
-            # For single-channel selection by layer_id from file A, map cleanly to merge or matching channel index
-            if cur_mode.startswith('channel_id:'):
-                sel_idx = max(0, self.layout_combo.currentIndex() - (3 if len(self.layers) > 1 else 1))
-                ch_layer = g_layers[min(sel_idx, len(g_layers) - 1)]
-                cur_mode = f'channel_id:{id(ch_layer)}'
-            return self.build_snapshot(
-                layers=g_layers,
-                rois=grp.get('rois') or [],
-                trace_snapshot=None,
-                start_frame=0,
-                end_frame=max(0, n_t - 1),
-                layout_mode_override=cur_mode,
-                crop_override=CropRegion('full', 0, raw_h, 0, raw_w),
-            )
-
         dlg = BatchVideoExportDialog(
-            self._open_groups, _build_for_group,
+            self._open_groups, self.build_batch_snapshot_for_group,
             container=cont, is_dark=self._is_dark, parent=self,
         )
         dlg.exec()

@@ -120,7 +120,7 @@ Unified parameter dialog (`Source`, spatial units `µm / px`, `Current Frame / E
 - Interactive 2D intensity scatter plot / cytofluorogram (Linear/Log) with **bidirectional brushing** (select points on the scatter plot to highlight pixels on the image, or select an ROI on the image to highlight points on the plot), plus colocalization mask export and time-course curves.
 
 ### 9. Publication Figure & Synced Video Export (`Export` Menu)
-- **Figure Composer (`Match Viewer`)**: Custom channel order, Merge placement, per-panel editable top-left labels & colors, non-destructive per-channel pseudocolor (LUT / custom color) overrides with optional grayscale single panels + colored Merge, grid rows/columns/spacing, black/white background, panel letters (`A, B, C`), pinned magnifier insets, vector ROIs, and full **Overlay Studio parity**. Exports **PNG**, **TIFF**, and **PDF / SVG** (full-resolution raster images paired with Adobe Illustrator-editable vector text, scale bars, and contours).
+- **Figure Composer & Original (1:1) Montage Export (`Match Viewer`)**: Supports both pixel-exact **`Original (1:1)`** layouts (identical RGB canvas for simultaneous **PNG + TIFF** export, exact pixel dividers/margins, zero hidden scaling) and **`Publication Layout`** (**PDF / SVG** with Adobe Illustrator-editable vector text, scale bars, and contours). Provides drag-reorderable panels, independent **`Show Panel`** and **`Include in Merge`** toggles, per-panel editable top-left labels & colors, non-destructive per-channel pseudocolors & export-only brightness/histogram/clipping controls, strict anisotropic X/Y scale bars, Merge geometry validation, reusable **Montage Presets** (auto-recalibrating across files with generic `Channel 1/2` confirmation), and a bottom-bar **`Export Montage`** one-click button.
 - **Calibrated Raw OME-TIFF**: Streaming plane-by-plane export preserving multidimensional axes, calibration metadata, and untouched raw pixel intensities (zero burned-in overlays).
 - **High-Speed Pixel-Exact Video Export (`MP4` / `MKV` / `GIF`)**: Defaults to **`Original (1:1)`** native pixel resolution with zero hidden downscaling, precomputed LUTs, persistent ND2 multi-channel reading, offscreen `QPainter` cached overlays, and a bounded background pipeline with `Auto` **NVIDIA NVENC** hardware encoding and transparent **CPU (`libx264`)** fallback. Supports **`High Quality`**, **`Fast Preview (50%)`**, **`Publication 4:4:4`** (sharp red/green fine structures), **`Lossless RGB (FFV1 MKV)`**, **`Full Image` / `Current View` / `Selected Region`** cropping, `Fit` / `100%` / `200%` live preview, **`Test Export`** side-by-side Original vs. Encoded PSNR/SSIM inspection, **`Full` / `Progressive`** synced fluorescence curves with experimental events, and **Batch Video Export** across multiple open files.
 
@@ -203,7 +203,7 @@ python -m pip install ".[onnx]"
 # Validate npe2 plugin manifest
 python -m npe2 validate napari_lutify
 
-# Run full test suite (64 tests: regressions, workstation, and Overlay Studio)
+# Run full automated test suite (89 tests: regressions, workstation, Overlay Studio, and audit checks)
 python -m unittest discover -s tests -v
 ```
 

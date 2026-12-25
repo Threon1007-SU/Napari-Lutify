@@ -20,7 +20,8 @@ from scipy.ndimage import gaussian_filter1d, map_coordinates
 from scipy.signal import correlate, find_peaks, hilbert, savgol_filter
 
 from ._display_tools import _axis_index, _layer_pixel_size_um, extract_2d_plane
-from ._lut_controls import channel_presentation
+from ._fluorescence import _contains_missing_plane
+from ._lut_controls import channel_presentation, channel_presentations
 from ._reader import get_frame_timestamps, lutify_metadata
 
 
@@ -99,6 +100,9 @@ class TraceSummary:
     time_lag: float
     peaks: list[PeakResult] = field(default_factory=list)
     params: dict = field(default_factory=dict)
+    event_rate: float = float('nan')
+    first_response_time: float = float('nan')
+    status_notes: dict = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -160,11 +164,15 @@ def build_trace_extraction_plan(
         roi_coords[roi.roi_id] = np.nonzero(mask)
         roi_meta[roi.roi_id] = {'name': roi.name, 'color': roi.color, 'group': roi.group}
 
+    pres = channel_presentations(layers)
     channel_specs = []
     channels = []
-    for layer in layers:
-        ch_name = channel_presentation(layer)[0]
-        channels.append(ch_name)
+    channel_ids = []
+    for ch_idx, layer in enumerate(layers):
+        uniq_name, _ = pres[layer]
+        ch_id = f'ch{ch_idx}:{uniq_name}'
+        channels.append(uniq_name)
+        channel_ids.append(ch_id)
         raw_arr = layer.data[0] if layer.multiscale else layer.data
         spatial_ndim = 3 if layer.rgb else 2
         n_non_spatial = max(0, raw_arr.ndim - spatial_ndim)
@@ -180,8 +188,11 @@ def build_trace_extraction_plan(
         src_path = getattr(getattr(layer, 'source', None), 'path', None)
         scene_id = lutify_metadata(getattr(layer, 'metadata', {}), 'scene', 0)
         source_group = (str(src_path) if src_path else f'mem:{id(raw_arr)}', scene_id)
+        missing_planes = lutify_metadata(getattr(layer, 'metadata', {}), 'missing_tiff_planes', ()) or ()
         channel_specs.append({
-            'channel': ch_name,
+            'channel': uniq_name,
+            'channel_id': ch_id,
+            'display_name': channel_presentation(layer)[0],
             'data': raw_arr,
             'shape': tuple(int(s) for s in raw_arr.shape),
             'rgb': bool(layer.rgb),
@@ -190,6 +201,7 @@ def build_trace_extraction_plan(
             'z_index': z_index,
             'fixed_steps': fixed_steps,
             'source_group': source_group,
+            'missing_planes': tuple(missing_planes),
         })
 
     return {
@@ -198,6 +210,7 @@ def build_trace_extraction_plan(
         'times': times,
         'time_unit': time_unit,
         'channels': channels,
+        'channel_ids': channel_ids,
         'roi_meta': roi_meta,
         'roi_coords': roi_coords,
         'channel_specs': channel_specs,
@@ -226,6 +239,7 @@ def iter_multi_roi_traces_from_plan(plan: dict, *, chunk_size: int = 1):
     specs = plan['channel_specs']
     total = len(frames)
     raw = {(rid, ch): np.full(total, np.nan, dtype=np.float64) for rid in roi_meta for ch in channels}
+    missing_frames: dict[tuple[str, int], str] = {}
 
     # Group channels sharing the same underlying source so Dask schedules their frame reads jointly.
     source_groups: list[list[dict]] = []
@@ -250,6 +264,11 @@ def iter_multi_roi_traces_from_plan(plan: dict, *, chunk_size: int = 1):
                 frame = int(frames[i])
                 for spec in grp:
                     idx = _slice_index_for_frame(spec, frame)
+                    # Honor TIFF missing-page metadata: NEVER read zero-padded missing pages as signal 0 (Item 06)!
+                    mp = spec.get('missing_planes')
+                    if mp and _contains_missing_plane(mp, idx, spec['shape']):
+                        missing_frames[(spec['channel'], frame)] = 'missing_page'
+                        continue
                     sliced = spec['data'][idx] if idx else spec['data']
                     if hasattr(sliced, 'compute') and hasattr(sliced, '__dask_graph__'):
                         dask_items.append((i, spec, sliced))
@@ -278,8 +297,10 @@ def iter_multi_roi_traces_from_plan(plan: dict, *, chunk_size: int = 1):
         'times': plan['times'],
         'time_unit': plan['time_unit'],
         'channels': channels,
+        'channel_ids': plan.get('channel_ids', channels),
         'roi_meta': roi_meta,
         'raw': raw,
+        'missing_frames': missing_frames,
     }
 
 
@@ -438,37 +459,76 @@ def compute_cross_roi_lag_and_phase(
     signal_a: np.ndarray,
     signal_ref: np.ndarray,
 ) -> tuple[float, float]:
-    """Compute (time_lag, phase_diff_deg) of signal_a relative to signal_ref.
+    """Compute `(time_lag, phase_diff_deg)` of `signal_a` relative to `signal_ref` (Item 09).
 
-    Positive time_lag means signal_a lags behind signal_ref.
+    Positive `time_lag` means `signal_a` lags behind `signal_ref`.
+    Returns `(nan, nan)` for constant signals or non-monotonic times, and uses physical event
+    peak-time lag (with `phase_deg = nan`) across large acquisition gaps instead of multiplying
+    frame index lag by median dt.
     """
     a = np.asarray(signal_a, dtype=np.float64)
     b = np.asarray(signal_ref, dtype=np.float64)
     n = min(len(a), len(b), len(times))
-    if n < 6:
+    if n < 4:
         return float('nan'), float('nan')
     a, b, t = a[:n], b[:n], np.asarray(times[:n], dtype=np.float64)
-    valid = np.isfinite(a) & np.isfinite(b)
-    if valid.sum() < 6:
+    valid = np.isfinite(a) & np.isfinite(b) & np.isfinite(t)
+    if valid.sum() < 4:
         return float('nan'), float('nan')
-    idx = np.arange(n)
-    a = np.interp(idx, idx[valid], a[valid])
-    b = np.interp(idx, idx[valid], b[valid])
-    a0, b0 = a - a.mean(), b - b.mean()
+    t_v = t[valid]
+    a_v = a[valid]
+    b_v = b[valid]
+    a0, b0 = a_v - a_v.mean(), b_v - b_v.mean()
+    # Constant signal cannot have a meaningful lag or phase (Item 09: never return fake 0 s / 0 deg!)
     if np.std(a0) < 1e-12 or np.std(b0) < 1e-12:
-        return 0.0, 0.0
-    corr = correlate(a0, b0, mode='full')
+        return float('nan'), float('nan')
+
+    dts = np.diff(t_v)
+    if np.any(dts <= 0):
+        return float('nan'), float('nan')
+    med_dt = float(np.median(dts))
+    max_dt = float(np.max(dts))
+    min_dt = float(np.min(dts))
+    is_gapped = med_dt > 0 and max_dt > 2.5 * med_dt
+    is_uneven = med_dt > 0 and ((max_dt - min_dt) / med_dt) > 0.05
+
+    if is_gapped:
+        # Large acquisition gap: never multiply index offset by median_dt!
+        # Compute physical event peak-time difference; continuous phase is unestimable across a gap.
+        peak_lag = float(t_v[int(np.argmax(a0))] - t_v[int(np.argmax(b0))])
+        return peak_lag, float('nan')
+
+    if is_uneven:
+        # Moderately uneven without large gaps: resample onto a uniform physical time grid first
+        n_grid = max(n, min(2048, int(round((t_v[-1] - t_v[0]) / max(med_dt, 1e-9))) + 1))
+        t_u = np.linspace(t_v[0], t_v[-1], n_grid)
+        au = np.interp(t_u, t_v, a_v)
+        bu = np.interp(t_u, t_v, b_v)
+        au0, bu0 = au - au.mean(), bu - bu.mean()
+        corr = correlate(au0, bu0, mode='full')
+        lags = np.arange(-(n_grid - 1), n_grid)
+        dt_u = float(t_u[1] - t_u[0]) if n_grid > 1 else med_dt
+        time_lag = int(lags[int(np.argmax(corr))]) * dt_u
+        pa = np.angle(hilbert(au0))
+        pb = np.angle(hilbert(bu0))
+        diff = np.angle(np.mean(np.exp(1j * (pa - pb))))
+        return float(time_lag), float(math.degrees(diff))
+
+    idx = np.arange(n)
+    a_i = np.interp(idx, idx[valid], a[valid])
+    b_i = np.interp(idx, idx[valid], b[valid])
+    a0_i, b0_i = a_i - a_i.mean(), b_i - b_i.mean()
+    corr = correlate(a0_i, b0_i, mode='full')
     lags = np.arange(-(n - 1), n)
     best_lag_frames = int(lags[int(np.argmax(corr))])
-    dt = float(np.median(np.diff(t))) if n > 1 else 1.0
-    time_lag = best_lag_frames * dt
+    time_lag = best_lag_frames * med_dt
 
     # Hilbert instantaneous phase difference (wrapped to [-180, 180])
-    pa = np.angle(hilbert(a0))
-    pb = np.angle(hilbert(b0))
+    pa = np.angle(hilbert(a0_i))
+    pb = np.angle(hilbert(b0_i))
     diff = np.angle(np.mean(np.exp(1j * (pa - pb))))
     phase_deg = float(math.degrees(diff))
-    return time_lag, phase_deg
+    return float(time_lag), phase_deg
 
 
 def analyze_peaks(
@@ -552,14 +612,33 @@ def analyze_peaks(
     ipis = np.diff([p.time for p in peaks]) if len(peaks) >= 2 else np.array([], dtype=float)
     mean_ipi = float(ipis.mean()) if ipis.size else float('nan')
     sd_ipi = float(ipis.std()) if ipis.size else float('nan')
-    freq = (1.0 / mean_ipi) if (ipis.size and mean_ipi > 0) else (len(peaks) / duration if duration > 0 else 0.0)
-    total_y = np.maximum(0.0, smoothed - global_base)
-    total_auc = float(np.trapezoid(total_y, t)) if hasattr(np, 'trapezoid') else float(np.trapz(total_y, t))
+    event_rate = (len(peaks) / duration) if duration > 0 else float('nan')
+    # Separate inter-peak oscillation frequency (>=2 peaks) from overall event rate (Item 09)
+    freq = (1.0 / mean_ipi) if (ipis.size and mean_ipi > 0) else float('nan')
+    first_resp = float(peaks[0].time) if peaks else float('nan')
+    status_notes: dict[str, str] = {}
+    if len(peaks) == 0:
+        status_notes['period'] = 'no_peaks'
+        status_notes['frequency'] = 'no_peaks'
+    elif len(peaks) == 1:
+        status_notes['period'] = 'single_peak_only'
+        status_notes['frequency'] = 'single_peak_only'
+
+    fin_mask = np.isfinite(smoothed) & np.isfinite(t)
+    if fin_mask.sum() >= 2:
+        total_y = np.maximum(0.0, smoothed[fin_mask] - global_base)
+        total_auc = float(np.trapezoid(total_y, t[fin_mask])) if hasattr(np, 'trapezoid') else float(np.trapz(total_y, t[fin_mask]))
+    else:
+        total_auc = 0.0
 
     if reference_values is not None:
         time_lag, phase_deg = compute_cross_roi_lag_and_phase(t, smoothed, reference_values)
+        if not np.isfinite(time_lag):
+            status_notes['time_lag'] = 'unestimable_constant_or_invalid'
+        if not np.isfinite(phase_deg):
+            status_notes['phase'] = 'unestimable_gap_or_constant'
     else:
-        time_lag, phase_deg = 0.0, 0.0
+        time_lag, phase_deg = float('nan'), float('nan')
 
     summary = TraceSummary(
         roi_id=roi_id,
@@ -582,6 +661,9 @@ def analyze_peaks(
             'prominence': prom, 'height': height, 'min_distance': min_distance,
             'smooth_method': smooth_method, 'smooth_window': smooth_window,
         },
+        event_rate=event_rate,
+        first_response_time=first_resp,
+        status_notes=status_notes,
     )
     return smoothed, summary
 
@@ -1419,40 +1501,47 @@ class TimeTracePanel(QWidget):
         series = []
         summaries = []
 
-        # Compute reference curve first for cross-ROI lag & phase
+        def _norm_one(rid_k: str, ch_k: str) -> np.ndarray | None:
+            r_raw = raw_map.get((rid_k, ch_k))
+            if r_raw is None:
+                return None
+            r_bg = raw_map.get((bg_rid, ch_k)) if (bg_rid and bg_rid != rid_k) else None
+            denom_arr = None
+            if mode == 'Channel Ratio' and len(channels) >= 2:
+                pref_denom = getattr(self, '_ratio_denom_channel', None)
+                if pref_denom and pref_denom in channels and pref_denom != ch_k:
+                    other_ch = pref_denom
+                else:
+                    other_ch = next((c for c in channels if c != ch_k), channels[0])
+                denom_arr = raw_map.get((rid_k, other_ch))
+                if denom_arr is not None and bg_rid and bg_rid != rid_k:
+                    other_bg = raw_map.get((bg_rid, other_ch))
+                    if other_bg is not None:
+                        denom_arr = denom_arr - other_bg
+            return normalize_trace(
+                r_raw, mode=mode, background=r_bg,
+                baseline_slice=self._baseline_slice, baseline_method=f0_method,
+                ratio_denominator=denom_arr,
+            )
+
+        # Compute reference curve with the EXACT same normalization, denominator & smoothing rules (Item 09)
         ref_curve = None
         if ref_rid is not None and active_channels:
-            r_raw = raw_map.get((ref_rid, active_channels[0]))
-            if r_raw is not None:
-                r_bg = raw_map.get((bg_rid, active_channels[0])) if bg_rid else None
-                ref_curve = normalize_trace(r_raw, mode=mode, background=r_bg,
-                                            baseline_slice=self._baseline_slice, baseline_method=f0_method)
+            r_norm = _norm_one(ref_rid, active_channels[0])
+            if r_norm is not None:
+                ref_curve = smooth_trace(r_norm, method='savgol', window=self.smooth_win.value())
 
         for rid, meta in roi_meta.items():
             if not self._roi_visible.get(rid, True):
                 continue
             for ch in active_channels:
-                raw_arr = raw_map.get((rid, ch))
-                if raw_arr is None:
+                norm = _norm_one(rid, ch)
+                if norm is None:
                     continue
-                bg_arr = raw_map.get((bg_rid, ch)) if (bg_rid and bg_rid != rid) else None
-                denom_arr = None
-                if mode == 'Channel Ratio' and len(channels) >= 2:
-                    other_ch = next((c for c in channels if c != ch), channels[0])
-                    denom_arr = raw_map.get((rid, other_ch))
-                    if denom_arr is not None and bg_rid and bg_rid != rid:
-                        other_bg = raw_map.get((bg_rid, other_ch))
-                        if other_bg is not None:
-                            denom_arr = denom_arr - other_bg
-                norm = normalize_trace(
-                    raw_arr, mode=mode, background=bg_arr,
-                    baseline_slice=self._baseline_slice, baseline_method=f0_method,
-                    ratio_denominator=denom_arr,
-                )
                 norm_map[(rid, ch)] = norm
                 key = f'{rid}|{ch}'
                 if ref_curve is None:
-                    ref_curve = norm
+                    ref_curve = smooth_trace(norm, method='savgol', window=self.smooth_win.value())
                 smoothed, summary = analyze_peaks(
                     times, norm, roi_id=rid, roi_name=meta['name'], channel=ch,
                     prominence=self._prominence_override,

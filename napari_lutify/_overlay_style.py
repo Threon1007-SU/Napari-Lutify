@@ -813,6 +813,42 @@ class ScaleBarComputation:
     display_text: str       # Combined displayed text
 
 
+class ScaleBarRangeError(ValueError):
+    """Raised when a fixed scale bar length cannot accurately fit inside the target panel."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        requested_value: float = 0.0,
+        min_value: float = 0.0,
+        max_value: float = 0.0,
+        unit: str = 'µm',
+    ):
+        super().__init__(message)
+        self.requested_value = float(requested_value)
+        self.min_value = float(min_value)
+        self.max_value = float(max_value)
+        self.unit = str(unit)
+
+
+def valid_scale_bar_range(
+    avail_span_px: float,
+    um_per_px: float,
+    *,
+    unit: str = 'µm',
+    max_fraction: float = 0.92,
+) -> tuple[float, float]:
+    """Return `(min_val, max_val)` representable fixed scale bar length in `unit`."""
+    min_px = 1.0
+    max_px = max(1.0, float(avail_span_px) * float(max_fraction))
+    u = normalize_unit_symbol(unit)
+    if u == 'px':
+        return (min_px, max_px)
+    scale = _UNIT_TO_UM.get(u, 1.0)
+    return (min_px * float(um_per_px) / scale, max_px * float(um_per_px) / scale)
+
+
 def choose_scale_bar_length(
     tile_width_px: float,
     tile_height_px: float,
@@ -820,37 +856,59 @@ def choose_scale_bar_length(
     style: ScaleBarStyle,
     *,
     hide_label_override: bool = False,
+    strict_fixed: bool = False,
+    image_px_per_tile_px: float = 1.0,
 ) -> ScaleBarComputation | None:
-    """Compute exact `(length_um, bar_px, value_str, unit_str)` for Auto or Fixed length mode."""
+    """Compute exact `(length_um, bar_px, value_str, unit_str)` for Auto or Fixed length mode.
+
+    Fixed mode never silently shrinks the bar while keeping an inconsistent physical label:
+    when out of bounds, it raises `ScaleBarRangeError` if `strict_fixed=True`, or returns `None`.
+    """
     if um_per_px is None or not np.isfinite(um_per_px) or um_per_px <= 0:
         return None
     avail_span = tile_height_px if style.orientation == 'vertical' else tile_width_px
     if avail_span < 32.0:
         return None
+    max_bar_px = avail_span * 0.92
+    img_px_scale = max(1e-9, float(image_px_per_tile_px))
 
     if str(style.length_mode).lower() == 'fixed':
         f_unit = normalize_unit_symbol(style.fixed_unit)
         f_val = max(1e-6, float(style.fixed_length))
         if f_unit == 'px':
-            bar_px = f_val
+            bar_px = f_val / img_px_scale
             length_um = bar_px * float(um_per_px)
+            if bar_px < (1.0 / img_px_scale) or bar_px > max_bar_px:
+                if strict_fixed:
+                    min_v, max_v = valid_scale_bar_range(avail_span * img_px_scale, um_per_px, unit='px')
+                    raise ScaleBarRangeError(
+                        f'Fixed scale bar ({f_val:.4g} px) exceeds panel span '
+                        f'(valid range: {min_v:.4g}–{max_v:.4g} px). Shorten it or switch to Auto.',
+                        requested_value=f_val, min_value=min_v, max_value=max_v, unit='px',
+                    )
+                return None
             val_str, unit_str = format_length_value_and_unit(
-                length_um, unit_mode='px', decimal_places=style.decimal_places, pixel_length=bar_px,
+                length_um, unit_mode='px', decimal_places=style.decimal_places, pixel_length=f_val,
             )
         else:
             length_um = f_val * _UNIT_TO_UM.get(f_unit, 1.0)
             bar_px = length_um / float(um_per_px)
+            if bar_px < 1.0 or bar_px > max_bar_px:
+                if strict_fixed:
+                    min_v, max_v = valid_scale_bar_range(avail_span, um_per_px, unit=f_unit)
+                    raise ScaleBarRangeError(
+                        f'Fixed scale bar ({f_val:.4g} {f_unit}) does not fit in panel '
+                        f'(valid range: {min_v:.4g}–{max_v:.4g} {f_unit}). Shorten it or switch to Auto.',
+                        requested_value=f_val, min_value=min_v, max_value=max_v, unit=f_unit,
+                    )
+                return None
             eff_unit = f_unit if style.unit_mode == 'auto' else style.unit_mode
             val_str, unit_str = format_length_value_and_unit(
-                length_um, unit_mode=eff_unit, decimal_places=style.decimal_places, pixel_length=bar_px,
+                length_um, unit_mode=eff_unit, decimal_places=style.decimal_places, pixel_length=bar_px * img_px_scale,
             )
-        # Do not draw fixed bar if it literally overflows the visible tile completely
-        if bar_px < 1.0 or bar_px > avail_span * 0.92:
-            bar_px = float(np.clip(bar_px, 1.0, avail_span * 0.92))
     else:
         # Auto mode: target 12%–18% of visible tile width (15% ideal), readable 1-2-5 sequence.
-        # Keep a healthy minimum screen length so the bar is never narrower than its own label,
-        # and cap ideal_px so zooming in smoothly steps 100 -> 50 -> 20 -> 10 -> 5 µm with steady visual length.
+        # Bar pixel length and displayed physical label are strictly derived from the SAME value.
         target_frac = float(np.clip(style.relative_width_pct / 100.0, 0.08, 0.35))
         ideal_px = float(np.clip(avail_span * target_frac, min(42.0, avail_span * 0.28), 160.0))
         min_px = max(28.0, min(ideal_px * 0.78, avail_span * max(0.08, target_frac - 0.03)))
@@ -868,15 +926,14 @@ def choose_scale_bar_length(
                     score = (0 if in_band else 1, abs(cand_px - ideal_px))
                     candidates.append((score, cand_um, cand_px))
         if not candidates:
-            # Graceful fallback for extreme zooms
-            cand_um = max(1e-6, power)
-            cand_px = cand_um / float(um_per_px)
-            length_um, bar_px = cand_um, float(np.clip(cand_px, 12.0, avail_span * 0.45))
+            # Graceful fallback for extreme zooms: keep bar_px and length_um strictly consistent
+            bar_px = float(np.clip(ideal_px, 12.0, avail_span * 0.45))
+            length_um = bar_px * float(um_per_px)
         else:
             candidates.sort(key=lambda x: x[0])
             _, length_um, bar_px = candidates[0]
         val_str, unit_str = format_length_value_and_unit(
-            length_um, unit_mode=style.unit_mode, decimal_places=style.decimal_places, pixel_length=bar_px,
+            length_um, unit_mode=style.unit_mode, decimal_places=style.decimal_places, pixel_length=bar_px * img_px_scale,
         )
 
     full_label = f'{val_str} {unit_str}'.strip()

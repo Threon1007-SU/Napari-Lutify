@@ -170,7 +170,7 @@ def draw_scale_bar_qpainter(
     """Paint one publication-grade Scale Bar into `painter` and return its hit-test handle."""
     vertical = style.orientation == 'vertical'
     bar_t = max(0.5, float(metrics.bar_thickness_px))
-    bar_len = max(4.0, float(comp.bar_px))
+    bar_len = max(1.0, float(comp.bar_px))
     has_ticks = bool(style.end_ticks or style.style in ('classic', 'scientific'))
     tick_h = max(bar_t + 2.0, float(metrics.tick_height_px)) if has_ticks else bar_t
     tick_t = max(1.0, float(metrics.tick_thickness_px))

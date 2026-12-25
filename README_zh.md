@@ -120,7 +120,7 @@
 - 提供双通道二维密度散点图（线性/对数）、共定位遮罩图层、指定 ROI 内及随时间变化的共定位曲线，并支持**散点图框选 ↔ 原图像素高亮双向联动**。
 
 ### 九、科研制图与同步视频导出（`Export` 菜单）
-- **论文级多通道排版导出（`Match Viewer`）**：自由排序通道与 Merge 位置，支持逐面板自定义左上角标注文字/颜色/位置/字号与无损通道伪彩切换（内置全部 napari LUT 与自定义颜色，支持单通道灰度 + Merge 彩色导出），可配置行列、间距、黑白背景、面板编号（`A, B, C`）、局部放大图与矢量 ROI，一键同步 **Overlay Studio** 样式。支持 **PNG**、**TIFF** 及 **PDF / SVG**（原始分辨率栅格图配合 Adobe Illustrator 可直接编辑的矢量文字、比例尺与轮廓）。
+- **论文级多通道排版与原始像素（1:1）拼图导出（`Match Viewer`）**：同时提供 **`Original (1:1)` 原始像素排版**（PNG 与 TIFF 共用同一 RGB 画布并支持一次同时输出，按原图像素精确设置分隔线与外边距）与 **`Publication Layout` 论文排版**（**PDF / SVG** 原始分辨率栅格图配合 Adobe Illustrator 可直接编辑的矢量文字、比例尺与轮廓）。支持拖动与上下排序、独立的 **`Show Panel` 与 `In Merge`** 勾选、逐面板自定义左上角标注文字/颜色/位置/字号、无损通道伪彩与导出专属亮度/直方图/截断比例调节、各向异性 X/Y 比例尺与 Merge 几何一致性校验、可跨文件复用并自动重算标定的**拼图预设**（通用 `Channel 1/2` 确认映射），以及底部通道栏 **`Export Montage`** 一键导出按钮。
 - **原始校准 OME-TIFF 导出**：逐平面流式写入，完整保留多维轴与物理标定信息，默认不叠加任何画布标注，保证定量数据纯净。
 - **高速像素级时间序列视频导出（`MP4` / `MKV` / `GIF`）**：默认 **`Original (1:1)`** 原始像素输出（零隐式缩放），内置预计算 LUT、ND2 持久化联合读取、离屏 `QPainter` 静态标注缓存及有界后台流水线，支持 `Auto` **NVIDIA NVENC** 硬件加速并自动回退至 **CPU（`libx264`）**。提供 **`High Quality`**、**`Fast Preview (50%)`**、**`Publication 4:4:4`**（清晰保留红绿微细结构）、**`Lossless RGB (FFV1 MKV)`** 无损预设，支持 **`Full Image` / `Current View` / `Selected Region`** 区域导出、`Fit` / `100%` / `200%` 实时预览、**`Test Export`** 真实编码前后同位对照（含 PSNR / SSIM）、**`Full` / `Progressive`** 同步荧光曲线与实验事件标记，以及**多文件批量视频导出**。
 
@@ -203,7 +203,7 @@ python -m pip install ".[onnx]"
 # 校验 npe2 插件清单
 python -m npe2 validate napari_lutify
 
-# 运行全部 64 项自动化测试（回归、工作站功能、Overlay Studio 与导出一致性）
+# 运行全部 89 项自动化测试（回归、工作站功能、Overlay Studio 及全面审查复测）
 python -m unittest discover -s tests -v
 ```
 

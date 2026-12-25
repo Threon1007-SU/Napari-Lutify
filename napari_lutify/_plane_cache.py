@@ -89,11 +89,94 @@ def invalidate_layer_planes(layer) -> None:
     PLANE_CACHE.invalidate_layer(id(layer))
 
 
+_AXIS_ALIASES = {
+    't': 't', 'time': 't',
+    'z': 'z', 'depth': 'z',
+    'p': 'p', 'pos': 'p', 'position': 'p', 'fov': 'p',
+    's': 's', 'series': 's', 'scene': 's',
+    'c': 'c', 'channel': 'c',
+}
+
+
+def _norm_axis_key(label) -> str:
+    raw = str(label).strip().casefold()
+    return _AXIS_ALIASES.get(raw, raw)
+
+
+def resolve_layer_lead_indices(
+    layer,
+    *,
+    t_index: int | None = None,
+    z_index: int | None = None,
+    axis_indices: dict[str, int] | None = None,
+    step_override: tuple | None = None,
+    dims=None,
+) -> tuple[tuple[int, ...], list[tuple[int, str, int]]]:
+    """Resolve leading non-spatial slice indices for `layer` and list any unresolved non-singleton axes.
+
+    Returns `(lead_indices, unresolved)` where each unresolved entry is `(axis_pos, axis_label, axis_size)`.
+    """
+    data = layer.data[0] if getattr(layer, 'multiscale', False) else layer.data
+    spatial = 3 if getattr(layer, 'rgb', False) else 2
+    lead = max(0, data.ndim - spatial)
+    raw_labels = list(getattr(layer, 'axis_labels', ()))
+    axes = [_norm_axis_key(raw_labels[i]) if i < len(raw_labels) else f'axis_{i}' for i in range(lead)]
+    t_ax = next((i for i, a in enumerate(axes) if a == 't'), None)
+    z_ax = next((i for i, a in enumerate(axes) if a == 'z'), None)
+
+    norm_map: dict[str, int] = {}
+    if axis_indices:
+        for k, v in axis_indices.items():
+            if v is not None:
+                norm_map[_norm_axis_key(k)] = int(v)
+                norm_map[str(k).strip().casefold()] = int(v)
+
+    if step_override is not None and len(step_override) == lead:
+        lead_indices = tuple(
+            max(0, min(int(step_override[ax]), max(0, int(data.shape[ax]) - 1)))
+            for ax in range(lead)
+        )
+        return lead_indices, []
+
+    lead_indices_list: list[int] = []
+    unresolved: list[tuple[int, str, int]] = []
+    for ax in range(lead):
+        size = int(data.shape[ax])
+        ax_norm = axes[ax]
+        ax_raw = str(raw_labels[ax]).strip() if ax < len(raw_labels) and str(raw_labels[ax]).strip() else f'Axis {ax}'
+        pos_key = f'axis_{ax}'
+        resolved = False
+        idx = 0
+        if ax_norm in norm_map:
+            idx = norm_map[ax_norm]
+            resolved = True
+        elif ax == t_ax and t_index is not None:
+            idx = int(t_index)
+            resolved = True
+        elif ax == z_ax and z_index is not None:
+            idx = int(z_index)
+            resolved = True
+        elif pos_key in norm_map:
+            idx = norm_map[pos_key]
+            resolved = True
+        elif dims is not None:
+            offset = dims.ndim - layer.ndim
+            d_ax = ax + offset
+            if 0 <= d_ax < dims.ndim:
+                idx = int(dims.current_step[d_ax])
+                resolved = True
+        if not resolved and size > 1:
+            unresolved.append((ax, ax_raw, size))
+        lead_indices_list.append(max(0, min(int(idx), max(0, size - 1))))
+    return tuple(lead_indices_list), unresolved
+
+
 def get_cached_2d_plane(
     layer,
     *,
     t_index: int | None = None,
     z_index: int | None = None,
+    axis_indices: dict[str, int] | None = None,
     step_override: tuple | None = None,
     data_revision: int = 0,
     dims=None,
@@ -106,31 +189,14 @@ def get_cached_2d_plane(
     data = layer.data[0] if getattr(layer, 'multiscale', False) else layer.data
     spatial = 3 if getattr(layer, 'rgb', False) else 2
     lead = max(0, data.ndim - spatial)
-    axes = [str(a).strip().casefold() for a in getattr(layer, 'axis_labels', ())]
-    t_ax = next((i for i, a in enumerate(axes) if a in ('t', 'time')), None)
-    z_ax = next((i for i, a in enumerate(axes) if a in ('z', 'depth')), None)
-
-    if step_override is not None and len(step_override) == lead:
-        lead_indices = tuple(
-            max(0, min(int(step_override[ax]), int(data.shape[ax]) - 1))
-            for ax in range(lead)
-        )
-    else:
-        lead_indices_list = []
-        for ax in range(lead):
-            size = int(data.shape[ax])
-            if ax == t_ax and t_index is not None:
-                idx = max(0, min(int(t_index), size - 1))
-            elif ax == z_ax and z_index is not None:
-                idx = max(0, min(int(z_index), size - 1))
-            elif dims is not None:
-                offset = dims.ndim - layer.ndim
-                d_ax = ax + offset
-                idx = max(0, min(int(dims.current_step[d_ax]), size - 1)) if 0 <= d_ax < dims.ndim else 0
-            else:
-                idx = 0
-            lead_indices_list.append(idx)
-        lead_indices = tuple(lead_indices_list)
+    lead_indices, _ = resolve_layer_lead_indices(
+        layer,
+        t_index=t_index,
+        z_index=z_index,
+        axis_indices=axis_indices,
+        step_override=step_override,
+        dims=dims,
+    )
 
     proj_mode = str(getattr(layer, 'projection_mode', 'none'))
     margins = ()

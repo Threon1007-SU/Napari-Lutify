@@ -27,7 +27,7 @@ from napari.qt import QtViewer
 from napari.qt.threading import create_worker
 from napari.settings import get_plugin_settings
 from napari.utils.colormaps import Colormap
-from napari.utils.notifications import show_warning
+from napari.utils.notifications import show_info, show_warning
 from napari.utils.theme import get_system_theme, get_theme
 from qtpy import QT6
 from qtpy.QtCore import QBuffer, QEvent, QIODevice, QItemSelectionModel, QObject, QRectF, QSignalBlocker, QSize, Qt, QTimer
@@ -45,7 +45,26 @@ from ._display_tools import (
     ImagePropertiesDialog, LinkViewsDialog, MagnifierDialog, PinnedInset,
     _axis_index, _layer_pixel_size_um, extract_2d_plane, render_channels_rgb,
 )
-from ._export import FigureExportDialog, VideoExportDialog, export_ome_tiff
+from ._export import (
+    BUILTIN_MONTAGE_PRESETS,
+    CalibrationMissingError,
+    ChannelMappingConfirmDialog,
+    DEFAULT_1TO1_PRESET_NAME,
+    FigureExportDialog,
+    MergeCompatibilityError,
+    MontagePreset,
+    ScaleBarRangeError,
+    VideoExportDialog,
+    build_panels_from_preset,
+    compose_publication_figure,
+    export_ome_tiff,
+    load_montage_presets,
+    preset_needs_channel_confirmation,
+    render_publication_montage_rgb,
+    save_montage_outputs,
+    save_publication_figure,
+    unique_output_paths,
+)
 from ._fluorescence import make_time_sampler
 from ._icons import tool_icon
 from ._lut_controls import (
@@ -62,7 +81,7 @@ from ._overlay_style import (
     load_default_overlay_config,
     system_ui_font_family,
 )
-from ._plane_cache import invalidate_layer_planes
+from ._plane_cache import _norm_axis_key, invalidate_layer_planes, resolve_layer_lead_indices
 from ._processing import (
     PROCESS_SPECS, ProcessDialog, ProcessingHistoryDialog, build_history_entry,
     cropped_layer_geometry, derived_layer_geometry, execute_process_operation,
@@ -74,7 +93,7 @@ from ._project import (
     resolve_assets_dir, resolve_project_files, save_project, snapshot_project_state,
     write_project_snapshot,
 )
-from ._reader import PLUGIN_NAME, apply_channel_override, get_reader, lutify_metadata, read_microscopy
+from ._reader import PLUGIN_NAME, apply_channel_override, get_reader, lutify_metadata, read_microscopy, sync_layer_calibration_metadata
 from ._roi_manager import (
     ROIBooleanDialog, ROIManagerModel, ROIManagerWidget, ROIMeasurementTableDialog,
     ROIRecord, SetMeasurementsConfig, SetMeasurementsDialog, export_measurement_rows,
@@ -405,10 +424,17 @@ class NapariLutify(QWidget):
         self._autosave_worker = None
         self._autosave_cancelled = False
         self._last_load_missing_assets: list[str] = []
+        self._last_load_mismatches: dict[str, dict] = {}
+        self._preserved_missing_files: list[dict] = []
         self._partial_recovery: bool = False
+        self._partial_recovery_source_path: Path | None = None
         self._trace_worker = None
         self._trace_generation: int = 0
         self._session_autosave_path = autosave_dir() / f'autosave_{uuid.uuid4().hex[:10]}.lutify'
+        self._active_montage_preset: str | None = None
+        self._montage_preset_store_path: Path | None = None
+        self._confirmed_preset_mappings: dict[tuple, dict[int, int]] = {}
+        self._last_montage_output_dir: Path | None = None
 
         self.roi_model = ROIManagerModel()
         self.history_manager = HistoryManager()
@@ -622,6 +648,20 @@ class NapariLutify(QWidget):
         self.trace_toggle_button.setToolTip('Toggle Time Series Analysis panel')
         self.trace_toggle_button.clicked.connect(self._toggle_time_trace_panel)
         bar_layout.addWidget(self.trace_toggle_button)
+
+        self.export_montage_button = QToolButton()
+        self.export_montage_button.setObjectName('lutifyExportMontageButton')
+        self.export_montage_button.setText('Export Montage')
+        self.export_montage_button.setToolTip(
+            'One-click export of the current image/series/slice using the active Montage Preset '
+            '(click arrow to switch presets or open Publication Figure Export)'
+        )
+        self.export_montage_button.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self._montage_preset_menu = QMenu(self.export_montage_button)
+        self._montage_preset_menu.aboutToShow.connect(self._populate_montage_preset_menu)
+        self.export_montage_button.setMenu(self._montage_preset_menu)
+        self.export_montage_button.clicked.connect(lambda _checked=False: self._quick_export_montage())
+        bar_layout.addWidget(self.export_montage_button)
 
         fit_button = QToolButton()
         fit_button.setText('Fit to View')
@@ -1004,6 +1044,86 @@ class NapariLutify(QWidget):
         z_val = int(dims.current_step[z_ax + offset]) if (z_ax is not None and 0 <= z_ax + offset < dims.ndim) else None
         return t_val, z_val
 
+    def _current_axis_snapshot(self) -> dict:
+        """Lock active file, Series, and ALL non-displayed axis indices (P, T, Z, ...) for export (P0-1)."""
+        group = self._groups.get(self._current)
+        scene = group.scene if group is not None else None
+        images = list(scene.images) if scene is not None else []
+        t_val, z_val = self._current_t_z()
+        dims = self.viewer.dims
+        step = tuple(int(s) for s in getattr(dims, 'current_step', ()))
+        axis_indices: dict[str, int] = {}
+        layer_steps: dict[object, tuple[int, ...]] = {}
+        non_singleton_tags: list[str] = []
+        tagged_axes: set[str] = set()
+
+        for layer in images:
+            data = layer.data[0] if getattr(layer, 'multiscale', False) else layer.data
+            spatial = 3 if getattr(layer, 'rgb', False) else 2
+            lead = max(0, data.ndim - spatial)
+            offset = dims.ndim - layer.ndim
+            raw_labels = list(getattr(layer, 'axis_labels', ()))
+            per_layer_step: list[int] = []
+            resolved_all = True
+            for ax in range(lead):
+                d_ax = ax + offset
+                size = int(data.shape[ax])
+                raw_lbl = str(raw_labels[ax]).strip() if ax < len(raw_labels) and str(raw_labels[ax]).strip() else ''
+                norm_lbl = _norm_axis_key(raw_lbl) if raw_lbl else f'axis_{ax}'
+                if 0 <= d_ax < len(step):
+                    val = max(0, min(int(step[d_ax]), max(0, size - 1)))
+                    per_layer_step.append(val)
+                    if norm_lbl and norm_lbl not in axis_indices:
+                        axis_indices[norm_lbl] = val
+                    if raw_lbl and raw_lbl.casefold() not in axis_indices:
+                        axis_indices[raw_lbl.casefold()] = val
+                    if size > 1 and norm_lbl not in tagged_axes:
+                        tagged_axes.add(norm_lbl)
+                        tag_name = (raw_lbl or f'A{ax}').upper()
+                        non_singleton_tags.append(f'{tag_name}{val}')
+                else:
+                    resolved_all = False
+            if resolved_all and len(per_layer_step) == lead:
+                layer_steps[layer] = tuple(per_layer_step)
+
+        if t_val is not None:
+            axis_indices.setdefault('t', int(t_val))
+        if z_val is not None:
+            axis_indices.setdefault('z', int(z_val))
+
+        file_name = group.name if group is not None else 'image'
+        scene_name = scene.name if scene is not None else ''
+        source_label = (
+            f'{file_name} [{scene_name}]'
+            if scene_name and scene_name != file_name and str(scene_name).lower() != 'default'
+            else file_name
+        )
+        base_stem = Path(file_name).stem or 'montage'
+        if scene_name and scene_name != file_name and str(scene_name).lower() not in ('default', 'series 0', '0'):
+            base_stem = f'{base_stem}_{scene_name}'
+        if non_singleton_tags:
+            base_stem = f"{base_stem}_{'_'.join(non_singleton_tags)}"
+        safe_stem = ''.join(ch if (ch.isalnum() or ch in ('-', '_', '.')) else '_' for ch in base_stem).strip('_') or 'montage'
+        if self._last_montage_output_dir is not None:
+            out_dir = self._last_montage_output_dir
+        elif group is not None and group.path:
+            out_dir = Path(group.path).parent
+        else:
+            out_dir = Path.cwd()
+
+        return {
+            'images': images,
+            't_val': t_val,
+            'z_val': z_val,
+            'axis_indices': axis_indices,
+            'layer_steps': layer_steps,
+            'dims': dims,
+            'source_label': source_label,
+            'default_stem': safe_stem,
+            'default_output_dir': out_dir,
+            'scene_key': self._scene_key,
+        }
+
     def _on_dims_step_changed(self, event=None):
         if not self._running or self._sync:
             return
@@ -1220,8 +1340,11 @@ class NapariLutify(QWidget):
         if isinstance(active, Shapes) and len(active.data):
             shapes_data_to_rois(active, self.roi_model, scene_key=scene_key, image_shape=shape)
         elif isinstance(active, Labels):
-            t_val, z_val = self._current_t_z()
-            plane = extract_2d_plane(active, t_index=t_val, z_index=z_val)
+            snap = self._current_axis_snapshot()
+            plane = extract_2d_plane(
+                active, t_index=snap['t_val'], z_index=snap['z_val'],
+                axis_indices=snap['axis_indices'], dims=snap['dims'],
+            )
             labels_array_to_rois(plane, self.roi_model, scene_key=scene_key)
         elif self._measurements.selected_trace is not None:
             tr = self._measurements.selected_trace
@@ -1268,8 +1391,11 @@ class NapariLutify(QWidget):
         if scene is None or not scene.images:
             return
         ref = scene.images[0]
-        t_val, z_val = self._current_t_z()
-        shape = extract_2d_plane(ref, t_index=t_val, z_index=z_val).shape[:2]
+        snap = self._current_axis_snapshot()
+        shape = extract_2d_plane(
+            ref, t_index=snap['t_val'], z_index=snap['z_val'],
+            axis_indices=snap['axis_indices'], dims=snap['dims'],
+        ).shape[:2]
         if action == 'from_shapes':
             active = next((l for l in ([self.viewer.layers.selection.active, *scene.annotations]) if isinstance(l, Shapes)), None)
             if active is None:
@@ -1283,7 +1409,10 @@ class NapariLutify(QWidget):
             if active is None:
                 QMessageBox.information(self, 'Import Labels', 'No Labels layer found in this file.')
                 return
-            plane = extract_2d_plane(active, t_index=t_val, z_index=z_val)
+            plane = extract_2d_plane(
+                active, t_index=snap['t_val'], z_index=snap['z_val'],
+                axis_indices=snap['axis_indices'], dims=snap['dims'],
+            )
             labels_array_to_rois(plane, self.roi_model, scene_key=scene_key)
             self.roi_manager.refresh()
             self._on_rois_changed()
@@ -1321,14 +1450,29 @@ class NapariLutify(QWidget):
         scene = self._scene
         if scene is None or not scene.images:
             return []
-        t_val, z_val = self._current_t_z()
-        planes = [(channel_presentation(l)[0], extract_2d_plane(l, t_index=t_val, z_index=z_val)) for l in scene.images]
+        snap = self._current_axis_snapshot()
+        planes = [
+            (
+                channel_presentation(l)[0],
+                extract_2d_plane(
+                    l,
+                    t_index=snap['t_val'],
+                    z_index=snap['z_val'],
+                    axis_indices=snap['axis_indices'],
+                    step_override=snap['layer_steps'].get(l),
+                    dims=snap['dims'],
+                ),
+            )
+            for l in scene.images
+        ]
         py_um, px_um = _layer_pixel_size_um(scene.images[0])
         rows = []
+        axis_cols = {k.upper(): v for k, v in snap['axis_indices'].items() if len(k) <= 2}
         for rid in ids:
             roi = self.roi_model.get(rid)
             if roi is not None:
-                rows.extend(measure_roi_on_planes(roi, planes, pixel_size_um=(py_um, px_um), config=self.roi_model.config))
+                for row in measure_roi_on_planes(roi, planes, pixel_size_um=(py_um, px_um), config=self.roi_model.config):
+                    rows.append({**axis_cols, **row} if axis_cols else row)
         return rows
 
     def _measure_rois(self, ids: list[str]):
@@ -1613,35 +1757,43 @@ class NapariLutify(QWidget):
             out[lbl] = step
         return out
 
-    def _open_process_dialog(self, op_key: str, *, initial_params: dict | None = None):
-        scene = self._scene
-        if scene is None or not scene.images:
-            QMessageBox.information(self, 'Process', 'Open an image first.')
-            return
-        t_val, z_val = self._current_t_z()
-        roi_mask, _ = self._active_roi_mask_for_layer(scene.images[0])
-        dlg = ProcessDialog(
-            op_key, scene.images, roi_mask=roi_mask, initial_params=initial_params,
-            current_t=t_val, current_z=z_val, parent=self,
-        )
-        dlg.preview_requested.connect(lambda src, arr: self._show_live_preview(src, arr, colormap=src.colormap, opacity=0.9))
-        dlg.preview_cleared.connect(self._clear_live_preview)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-        cfg = dlg.get_settings()
-        src = cfg['source_layer']
-        sec = cfg['secondary_layer']
+    def _execute_process_config(
+        self,
+        op_key: str,
+        cfg: dict,
+        *,
+        t_val: int | None = None,
+        z_val: int | None = None,
+        axis_indices: dict[str, int] | None = None,
+        layer_steps: dict | None = None,
+        roi_mask=None,
+        interactive: bool = True,
+    ):
+        """Execute a ProcessDialog configuration atomically (geometry + layer creation + history) (Item 01)."""
+        src = cfg.get('source_layer')
+        sec = cfg.get('secondary_layer')
         if src is None:
-            return
+            return None
         try:
             py_um, _ = _layer_pixel_size_um(src)
             src_raw = src.data[0] if src.multiscale else src.data
             src_shape = tuple(int(s) for s in src_raw.shape)
             source_frame_indices = None
+            step_src = (layer_steps.get(src) if layer_steps and src in layer_steps else None)
+            step_sec = (layer_steps.get(sec) if (sec is not None and layer_steps and sec in layer_steps) else None)
             if cfg['scope'] == 'frame':
                 source_frame_indices = self._current_non_spatial_indices(src)
-                arr_in = extract_2d_plane(src, t_index=t_val, z_index=z_val, dims=self.viewer.dims)
-                sec_in = extract_2d_plane(sec, t_index=t_val, z_index=z_val, dims=self.viewer.dims) if sec is not None else None
+                arr_in = extract_2d_plane(
+                    src, t_index=t_val, z_index=z_val,
+                    axis_indices=axis_indices, step_override=step_src, dims=self.viewer.dims,
+                )
+                sec_in = (
+                    extract_2d_plane(
+                        sec, t_index=t_val, z_index=z_val,
+                        axis_indices=axis_indices, step_override=step_sec, dims=self.viewer.dims,
+                    )
+                    if sec is not None else None
+                )
             else:
                 arr_in = np.asarray(src_raw)
                 sec_in = np.asarray(sec.data[0] if sec.multiscale else sec.data) if sec is not None else None
@@ -1654,67 +1806,168 @@ class NapariLutify(QWidget):
                 secondary_data=sec_in, roi_mask=roi_mask,
             )
             if cfg['scope'] == 'roi' and roi_mask is not None:
-                # Preserve pixels outside ROI
                 base = arr_in.copy()
                 base[..., roi_mask] = res[..., roi_mask]
                 res = base
-        except Exception as exc:
-            QMessageBox.warning(self, 'Processing Failed', str(exc))
-            return
 
-        ch_name = channel_presentation(src)[0]
-        if source_frame_indices:
-            extra = dict(extra or {})
-            extra['source_frame_indices'] = source_frame_indices
-        hist = build_history_entry(op_key, ch_name, exec_params, cfg['units'], cfg['scope'], extra)
+            ch_name = channel_presentation(src)[0]
+            if source_frame_indices:
+                extra = dict(extra or {})
+                extra['source_frame_indices'] = source_frame_indices
+            hist = build_history_entry(op_key, ch_name, exec_params, cfg['units'], cfg['scope'], extra)
 
-        # Protect raw source channels AND forbid in-place overwrites whenever ndim or shape changes.
-        must_create_new = (
-            bool(cfg['create_new'])
-            or _is_image_channel(src)
-            or res.ndim != src.ndim
-            or tuple(int(s) for s in res.shape) != src_shape
-        )
-        if must_create_new:
-            suffix = PROCESS_SPECS[op_key]['suffix']
-            dropped_axis = int(cfg['axis']) if (op_key == 'projection' and cfg.get('axis') is not None) else None
-            geom = derived_layer_geometry(src, res.ndim, dropped_axis=dropped_axis)
-            self._add_processed_child_layer(
-                src, res, f'{ch_name} - {suffix}', hist,
-                geometry=geom,
-                source_frame_indices=source_frame_indices,
+            # Protect raw source channels AND forbid in-place overwrites whenever ndim or shape changes.
+            must_create_new = (
+                bool(cfg.get('create_new', True))
+                or _is_image_channel(src)
+                or res.ndim != src.ndim
+                or tuple(int(s) for s in res.shape) != src_shape
             )
-        else:
-            src.data = res
-            invalidate_layer_planes(src)
-            self._mark_dirty()
-        self.history_manager.record(op_key, PROCESS_SPECS[op_key]['title'], exec_params, channel=ch_name, units=cfg['units'])
-        self.history_panel.refresh()
+            created_layer = src
+            if must_create_new:
+                suffix = PROCESS_SPECS[op_key]['suffix']
+                collapsed_axis = None
+                if op_key == 'projection' and res.ndim == src.ndim - 1:
+                    raw_ax = cfg.get('axis')
+                    collapsed_axis = int(raw_ax) if raw_ax is not None else 0
+                geom = derived_layer_geometry(src, res.ndim, collapsed_axis=collapsed_axis)
+                if len(geom.get('scale', ())) != res.ndim:
+                    raise ValueError(
+                        f'Derived layer geometry mismatch: expected {res.ndim} axes, got {len(geom.get("scale", ()))}.'
+                    )
+                created_layer = self._add_processed_child_layer(
+                    src, res, f'{ch_name} - {suffix}', hist,
+                    geometry=geom,
+                    source_frame_indices=source_frame_indices,
+                )
+            else:
+                src.data = res
+                invalidate_layer_planes(src)
+                self._mark_dirty()
+
+            hist_params = dict(exec_params)
+            hist_params['scope'] = cfg['scope']
+            hist_params['source_layer'] = src.name
+            if source_frame_indices:
+                hist_params['source_frame_indices'] = dict(source_frame_indices)
+            self.history_manager.record(
+                op_key, PROCESS_SPECS[op_key]['title'], hist_params,
+                channel=ch_name, units=cfg['units'],
+            )
+            self.history_panel.refresh()
+            return created_layer
+        except Exception as exc:
+            if interactive:
+                QMessageBox.warning(self, 'Processing Failed', str(exc))
+                return None
+            raise
+
+    def _open_process_dialog(self, op_key: str, *, initial_params: dict | None = None):
+        scene = self._scene
+        if scene is None or not scene.images:
+            QMessageBox.information(self, 'Process', 'Open an image first.')
+            return
+        snap = self._current_axis_snapshot()
+        roi_mask, _ = self._active_roi_mask_for_layer(scene.images[0])
+        dlg = ProcessDialog(
+            op_key, scene.images, roi_mask=roi_mask, initial_params=initial_params,
+            current_t=snap['t_val'], current_z=snap['z_val'], parent=self,
+        )
+        dlg.preview_requested.connect(lambda src, arr: self._show_live_preview(src, arr, colormap=src.colormap, opacity=0.9))
+        dlg.preview_cleared.connect(self._clear_live_preview)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        self._execute_process_config(
+            op_key,
+            dlg.get_settings(),
+            t_val=snap['t_val'],
+            z_val=snap['z_val'],
+            axis_indices=snap['axis_indices'],
+            layer_steps=snap['layer_steps'],
+            roi_mask=roi_mask,
+            interactive=True,
+        )
 
     def _open_threshold_dialog(self):
         scene = self._scene
         if scene is None or not scene.images:
             QMessageBox.information(self, 'Threshold', 'Open an image first.')
             return
-        t_val, z_val = self._current_t_z()
-        dlg = ThresholdDialog(scene.images, current_t=t_val, current_z=z_val, parent=self)
+        snap = self._current_axis_snapshot()
+        dlg = ThresholdDialog(
+            scene.images,
+            current_t=snap['t_val'],
+            current_z=snap['z_val'],
+            axis_indices=snap['axis_indices'],
+            layer_steps=snap['layer_steps'],
+            dims=snap['dims'],
+            parent=self,
+        )
         red_mask_cmap = Colormap([[0, 0, 0, 0], [1, 0.15, 0.15, 0.55]], name='lutify_red_mask')
         dlg.preview_updated.connect(lambda src, mask: self._show_live_preview(src, mask, colormap=red_mask_cmap, opacity=0.75))
         dlg.preview_cleared.connect(self._clear_live_preview)
-        dlg.labels_requested.connect(self._create_segmented_labels)
+        dlg.labels_requested.connect(
+            lambda src, arr, nm, add_r: self._create_segmented_labels(
+                src, arr, nm, add_r,
+                threshold_params=getattr(dlg, 'last_params', None),
+                axis_snapshot=snap,
+            )
+        )
         dlg.exec()
 
-    def _create_segmented_labels(self, source_layer, labels_arr: np.ndarray, name: str, add_to_rois: bool):
+    def _create_segmented_labels(
+        self,
+        source_layer,
+        labels_arr: np.ndarray,
+        name: str,
+        add_to_rois: bool,
+        *,
+        threshold_params: dict | None = None,
+        axis_snapshot: dict | None = None,
+        roi_slice_mode: str = 'current_plane',
+    ):
+        snap = axis_snapshot or self._current_axis_snapshot()
         ndim_diff = source_layer.ndim - labels_arr.ndim
         scale = source_layer.scale[ndim_diff:] if ndim_diff >= 0 else source_layer.scale
         units = source_layer.units[ndim_diff:] if ndim_diff >= 0 else source_layer.units
-        self.viewer.add_labels(labels_arr, name=name, scale=scale, units=units)
+        translate = source_layer.translate[ndim_diff:] if ndim_diff >= 0 else source_layer.translate
+        axes = source_layer.axis_labels[ndim_diff:] if ndim_diff >= 0 else source_layer.axis_labels
+        lbl_meta = {'napari_lutify_source_frame_indices': dict(snap.get('axis_indices') or {})}
+        lbl_layer = self.viewer.add_labels(
+            labels_arr, name=name, scale=scale, units=units,
+            translate=translate, axis_labels=axes, metadata=lbl_meta,
+        )
         if add_to_rois:
-            plane = labels_arr if labels_arr.ndim == 2 else labels_arr[tuple(0 for _ in range(labels_arr.ndim - 2))]
-            labels_array_to_rois(plane, self.roi_model, scene_key=self._scene_key)
+            if labels_arr.ndim == 2:
+                labels_array_to_rois(labels_arr, self.roi_model, scene_key=self._scene_key)
+            elif roi_slice_mode == 'per_slice':
+                lead_shape = labels_arr.shape[:-2]
+                for idx in np.ndindex(lead_shape):
+                    tag = ','.join(str(v) for v in idx)
+                    labels_array_to_rois(labels_arr[idx], self.roi_model, scene_key=self._scene_key, group=f'Slice({tag})')
+            elif roi_slice_mode == 'current_plane':
+                plane = extract_2d_plane(
+                    lbl_layer,
+                    t_index=snap.get('t_val'),
+                    z_index=snap.get('z_val'),
+                    axis_indices=snap.get('axis_indices'),
+                    dims=snap.get('dims'),
+                )
+                labels_array_to_rois(plane, self.roi_model, scene_key=self._scene_key)
+            # roi_slice_mode == 'keep_3d_labels' keeps the 3D labels without flattening into 2D ROIs
             self.roi_manager.refresh()
             self._on_rois_changed()
-        self.history_manager.record('threshold', name, {'method': name}, channel=channel_presentation(source_layer)[0])
+        # Record exact structured threshold algorithm ID & parameters (NEVER layer display title!) (Item 08)
+        rec_params = dict(threshold_params) if threshold_params else {}
+        if 'method' not in rec_params:
+            # Parse canonical method safely if called from model segmentation / external caller
+            known = ('Otsu', 'Manual', 'Triangle', 'Li', 'Yen', 'Local (Gaussian)', 'Local (Sauvola)')
+            matched = next((m for m in known if m.lower() in name.lower()), None)
+            rec_params['method'] = matched or 'Otsu'
+        rec_params.pop('pixel_size_um', None)
+        self.history_manager.record(
+            'threshold', name, rec_params, channel=channel_presentation(source_layer)[0],
+        )
         self.history_panel.refresh()
         self._mark_dirty()
 
@@ -1722,13 +1975,25 @@ class NapariLutify(QWidget):
         scene = self._scene
         if scene is None or not scene.images:
             return
-        t_val, z_val = self._current_t_z()
+        snap = self._current_axis_snapshot()
         lbl_layer = next((l for l in ([self.viewer.layers.selection.active, *scene.annotations]) if isinstance(l, Labels)), None)
         if lbl_layer is None:
             QMessageBox.information(self, 'Analyze Particles', 'Create or select a Labels layer first (e.g. via Process → Segmentation → Threshold).')
             return
-        lbl_2d = extract_2d_plane(lbl_layer, t_index=t_val, z_index=z_val)
-        planes = [(channel_presentation(l)[0], extract_2d_plane(l, t_index=t_val, z_index=z_val)) for l in scene.images]
+        lbl_2d = extract_2d_plane(
+            lbl_layer, t_index=snap['t_val'], z_index=snap['z_val'],
+            axis_indices=snap['axis_indices'], dims=snap['dims'],
+        )
+        planes = [
+            (
+                channel_presentation(l)[0],
+                extract_2d_plane(
+                    l, t_index=snap['t_val'], z_index=snap['z_val'],
+                    axis_indices=snap['axis_indices'], step_override=snap['layer_steps'].get(l), dims=snap['dims'],
+                ),
+            )
+            for l in scene.images
+        ]
         py_um, px_um = _layer_pixel_size_um(scene.images[0])
         dlg = AnalyzeParticlesDialog(lbl_2d, planes, (py_um, px_um), parent=self)
         dlg.locate_requested.connect(self._locate_point_in_canvas)
@@ -1790,18 +2055,232 @@ class NapariLutify(QWidget):
         if scene is None or not scene.images:
             QMessageBox.information(self, 'Figure Export', 'Open an image first.')
             return
-        t_val, z_val = self._current_t_z()
+        snap = self._current_axis_snapshot()
         rois = self.roi_model.rois_for_scene(self._scene_key)
-        time_s, total_f = self._current_time_and_total(scene.images[0], t_val)
+        time_s, total_f = self._current_time_and_total(scene.images[0], snap['t_val'])
         dlg = FigureExportDialog(
-            scene.images, rois=rois, insets=self.pinned_insets,
-            current_t=t_val, current_z=z_val,
+            snap['images'], rois=rois, insets=self.pinned_insets,
+            current_t=snap['t_val'], current_z=snap['z_val'],
+            axis_indices=snap['axis_indices'],
+            layer_steps=snap['layer_steps'],
+            dims=snap['dims'],
+            source_label=snap['source_label'],
+            default_stem=snap['default_stem'],
+            default_output_dir=snap['default_output_dir'],
+            preset_store_path=self._montage_preset_store_path,
+            initial_preset=self._active_montage_preset,
             overlay_config=self.overlay_config,
             current_time_s=time_s,
             total_frames=total_f,
             parent=self,
         )
         dlg.exec()
+        sel_preset = dlg.selected_preset_name()
+        if sel_preset:
+            self._active_montage_preset = sel_preset
+        out_txt = dlg.output_dir_edit.text().strip()
+        if out_txt:
+            self._last_montage_output_dir = Path(out_txt)
+
+    def _available_montage_presets(self) -> dict[str, MontagePreset]:
+        presets = dict(BUILTIN_MONTAGE_PRESETS)
+        presets.update(load_montage_presets(self._montage_preset_store_path))
+        return presets
+
+    def _select_active_montage_preset(self, preset_name: str):
+        self._active_montage_preset = str(preset_name)
+
+    def _populate_montage_preset_menu(self):
+        self._montage_preset_menu.clear()
+        presets = self._available_montage_presets()
+        active = self._active_montage_preset or DEFAULT_1TO1_PRESET_NAME
+        if active not in presets:
+            active = DEFAULT_1TO1_PRESET_NAME
+
+        hdr = self._montage_preset_menu.addAction(f'Active Preset: {active}')
+        hdr.setEnabled(False)
+        self._montage_preset_menu.addSeparator()
+
+        for name in presets:
+            act = self._montage_preset_menu.addAction(name)
+            act.setCheckable(True)
+            act.setChecked(name == active)
+            act.triggered.connect(lambda _checked=False, n=name: self._select_active_montage_preset(n))
+
+        self._montage_preset_menu.addSeparator()
+        export_now = self._montage_preset_menu.addAction('Export Now (One-Click)')
+        export_now.triggered.connect(lambda _checked=False: self._quick_export_montage())
+        cfg_act = self._montage_preset_menu.addAction('Publication Figure Export & Presets…')
+        cfg_act.triggered.connect(self._open_figure_export)
+
+    def _quick_export_montage(
+        self,
+        *,
+        preset_name: str | None = None,
+        output_dir: str | Path | None = None,
+        stem: str | None = None,
+        explicit_mapping: dict[int, int] | None = None,
+        interactive: bool = True,
+    ) -> list[Path]:
+        """One-click direct montage export using the active preset on current file, Series, and full axes (P1-3)."""
+        scene = self._scene
+        if scene is None or not scene.images:
+            if interactive:
+                QMessageBox.information(self, 'Export Montage', 'Open an image first.')
+            return []
+
+        snap = self._current_axis_snapshot()
+        images = snap['images']
+        presets = self._available_montage_presets()
+        chosen_name = preset_name or self._active_montage_preset or DEFAULT_1TO1_PRESET_NAME
+        preset = presets.get(chosen_name) or BUILTIN_MONTAGE_PRESETS[DEFAULT_1TO1_PRESET_NAME]
+        self._active_montage_preset = preset.name
+
+        # Confirm generic Channel 1/2 mapping before blindly applying staining names/colors
+        mapping = explicit_mapping
+        cache_key = (snap['scene_key'], preset.name, tuple(id(l) for l in images))
+        if mapping is None and preset_needs_channel_confirmation(preset, images):
+            cached = self._confirmed_preset_mappings.get(cache_key)
+            if cached is not None:
+                mapping = cached
+            elif interactive:
+                confirm = ChannelMappingConfirmDialog(preset, images, parent=self)
+                if confirm.exec() != QDialog.DialogCode.Accepted:
+                    return []
+                mapping = confirm.mapping()
+                self._confirmed_preset_mappings[cache_key] = dict(mapping)
+            else:
+                raise ValueError(
+                    'Target channels have generic names (e.g. Channel 1/2); '
+                    'confirm channel mapping before applying this preset.'
+                )
+
+        panel_specs, merge_layers, ch_overrides = build_panels_from_preset(
+            preset, images, explicit_mapping=mapping,
+        )
+        rois = self.roi_model.rois_for_scene(self._scene_key)
+        time_s, total_f = self._current_time_and_total(images[0], snap['t_val'])
+        out_base = (
+            Path(output_dir)
+            if output_dir is not None
+            else (Path(preset.output_dir) if str(preset.output_dir).strip() else snap['default_output_dir'])
+        )
+        out_base.mkdir(parents=True, exist_ok=True)
+        out_stem = str(stem or snap['default_stem']).strip() or 'montage'
+        formats = list(preset.output_formats) if preset.output_formats else ['png', 'tif']
+        cols = int(preset.cols) if int(preset.cols) > 0 else max(1, len(panel_specs))
+        rows = max(1, int(preset.rows))
+        border_col = '#ffffff' if str(preset.bg_color).lower() in ('#000000', 'black') else '#222222'
+        show_rois = bool(getattr(preset, 'show_rois', False))
+        show_insets = bool(getattr(preset, 'show_insets', False))
+
+        try:
+            if str(preset.layout_mode) == 'original_1to1':
+                rgb, _layout, _meta = render_publication_montage_rgb(
+                    images,
+                    panel_specs=panel_specs,
+                    merge_layers=merge_layers,
+                    rows=rows,
+                    cols=cols,
+                    gap_px=int(preset.gap_px),
+                    outer_margin_px=int(preset.outer_margin_px),
+                    bg_color=preset.bg_color,
+                    divider_color=preset.divider_color,
+                    border_width=float(preset.border_width),
+                    border_color=border_col,
+                    t_index=snap['t_val'],
+                    z_index=snap['z_val'],
+                    axis_indices=snap['axis_indices'],
+                    layer_steps=snap['layer_steps'],
+                    dims=snap['dims'],
+                    show_labels=bool(preset.show_labels),
+                    label_font_size=float(preset.label_font_size),
+                    label_placement=preset.label_placement,
+                    label_position=preset.label_position,
+                    panel_letters=preset.panel_letters,
+                    show_scale_bar=bool(preset.show_scale_bar),
+                    scale_bar_length=float(preset.scale_bar_length),
+                    scale_bar_unit=preset.scale_bar_unit,
+                    scale_bar_orientation=preset.scale_bar_orientation,
+                    scale_bar_position=preset.scale_bar_position,
+                    scale_bar_scope=preset.scale_bar_scope,
+                    rois=rois,
+                    show_rois=show_rois,
+                    insets=self.pinned_insets,
+                    show_insets=show_insets,
+                    overlay_config=self.overlay_config,
+                    match_viewer=bool(preset.match_viewer),
+                    frame_time_s=time_s,
+                    total_frames=total_f,
+                    channel_overrides=ch_overrides,
+                    grayscale_channels=bool(preset.grayscale_channels),
+                    strict_scale_bar=True,
+                )
+                written = save_montage_outputs(rgb, out_base, out_stem, formats, auto_number=True)
+            else:
+                fig = compose_publication_figure(
+                    images,
+                    panel_specs=panel_specs,
+                    merge_layers=merge_layers,
+                    rows=rows,
+                    cols=cols,
+                    t_index=snap['t_val'],
+                    z_index=snap['z_val'],
+                    axis_indices=snap['axis_indices'],
+                    layer_steps=snap['layer_steps'],
+                    dims=snap['dims'],
+                    bg_color=preset.bg_color,
+                    border_color=border_col,
+                    border_width=float(preset.border_width),
+                    spacing=float(preset.spacing),
+                    show_labels=bool(preset.show_labels),
+                    label_font_size=float(preset.label_font_size),
+                    label_placement=preset.label_placement,
+                    label_position=preset.label_position,
+                    panel_letters=preset.panel_letters,
+                    show_scale_bar=bool(preset.show_scale_bar),
+                    scale_bar_um=float(preset.scale_bar_length),
+                    scale_bar_unit=preset.scale_bar_unit,
+                    scale_bar_orientation=preset.scale_bar_orientation,
+                    scale_bar_position=preset.scale_bar_position,
+                    scale_bar_scope=preset.scale_bar_scope,
+                    rois=rois,
+                    show_rois=show_rois,
+                    insets=self.pinned_insets,
+                    show_insets=show_insets,
+                    dpi=int(preset.dpi),
+                    overlay_config=self.overlay_config,
+                    match_viewer=bool(preset.match_viewer),
+                    frame_time_s=time_s,
+                    total_frames=total_f,
+                    channel_overrides=ch_overrides,
+                    grayscale_channels=bool(preset.grayscale_channels),
+                    strict_scale_bar=True,
+                )
+                targets = unique_output_paths(out_base, out_stem, formats)
+                written = []
+                for p in targets:
+                    save_publication_figure(fig, p, dpi=int(preset.dpi))
+                    written.append(p)
+        except (MergeCompatibilityError, ScaleBarRangeError, CalibrationMissingError, ValueError) as exc:
+            if interactive:
+                box = QMessageBox(self)
+                box.setIcon(QMessageBox.Icon.Warning)
+                box.setWindowTitle('Montage Export Blocked')
+                box.setText(str(exc))
+                open_btn = box.addButton('Open Export Dialog…', QMessageBox.ButtonRole.AcceptRole)
+                box.addButton(QMessageBox.StandardButton.Close)
+                box.exec()
+                if box.clickedButton() == open_btn:
+                    self._open_figure_export()
+                return []
+            raise
+
+        self._last_montage_output_dir = out_base
+        if written and interactive:
+            names = ', '.join(p.name for p in written)
+            show_info(f'Exported montage ({preset.name}): {names}')
+        return written
 
     def _current_time_and_total(self, ref_layer, t_val: int | None) -> tuple[float | None, int | None]:
         t_ax = _axis_index(ref_layer, ('t', 'time'))
@@ -1849,12 +2328,27 @@ class NapariLutify(QWidget):
                 continue
             ref = g_scene.images[0]
             t_ax = _axis_index(ref, ('t', 'time'))
+            z_ax = _axis_index(ref, ('z', 'depth'))
             d0 = ref.data[0] if getattr(ref, 'multiscale', False) else ref.data
             n_f = int(d0.shape[t_ax]) if t_ax is not None else 1
+            grp_z = None
+            if z_ax is not None:
+                if (g_key, grp.active_scene) == self._scene_key:
+                    grp_z = z_val
+                elif g_scene.view is not None and len(g_scene.view.step) >= ref.ndim:
+                    offset = len(g_scene.view.step) - ref.ndim
+                    if 0 <= z_ax + offset < len(g_scene.view.step):
+                        grp_z = int(g_scene.view.step[z_ax + offset])
+                else:
+                    grp_z = 0
             open_groups.append({
                 'name': grp.name,
+                'path': grp.path,
+                'scene_key': (g_key, grp.active_scene),
                 'layers': list(g_scene.images),
                 'rois': self.roi_model.rois_for_scene((g_key, grp.active_scene)),
+                'z_index': grp_z,
+                'trace_snapshot': (snap if (g_key, grp.active_scene) == self._scene_key else None),
                 'n_frames': n_f,
             })
         dlg = VideoExportDialog(
@@ -2210,9 +2704,34 @@ class NapariLutify(QWidget):
         if self._autosave_worker is worker:
             self._autosave_worker = None
 
+    def _in_memory_group_names(self) -> list[str]:
+        return [grp.name for grp in self._groups.values() if not grp.path]
+
+    def _warn_in_memory_groups(self) -> bool:
+        unsaved = self._in_memory_group_names()
+        if not unsaved:
+            return True
+        ans = QMessageBox.question(
+            self,
+            'Unsaved In-Memory Layers',
+            'The following image group(s) are not backed by files on disk and will NOT be included '
+            'in the .lutify project unless exported/saved first:\n\n• '
+            + '\n• '.join(unsaved[:10])
+            + '\n\nContinue saving the remaining file-backed items?',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Yes,
+        )
+        return ans == QMessageBox.StandardButton.Yes
+
     def save_project_quick(self):
+        # Partial recovery protection: default to saving a recovery copy instead of overwriting original (Item 11)
+        if self._partial_recovery:
+            self.save_project_as_dialog()
+            return
         if self._project_path is None:
             self.save_project_as_dialog()
+            return
+        if not self._warn_in_memory_groups():
             return
         try:
             save_project(self._project_path, self, notes=self._project_notes, create_version_snapshot=True)
@@ -2223,13 +2742,21 @@ class NapariLutify(QWidget):
             QMessageBox.warning(self, 'Save Project Failed', str(exc))
 
     def save_project_as_dialog(self):
-        default = str(self._project_path) if self._project_path else 'Experiment_01.lutify'
+        if self._partial_recovery and self._partial_recovery_source_path is not None:
+            src = self._partial_recovery_source_path
+            default = str(src.with_name(f'{src.stem}_recovered.lutify'))
+        else:
+            default = str(self._project_path) if self._project_path else 'Experiment_01.lutify'
         path, _ = QFileDialog.getSaveFileName(self, 'Save Lutify Project', default, 'Lutify Project (*.lutify)')
         if not path:
+            return
+        if not self._warn_in_memory_groups():
             return
         try:
             saved = save_project(path, self, notes=self._project_notes, create_version_snapshot=True)
             self._project_path = saved
+            self._partial_recovery = False
+            self._partial_recovery_source_path = None
             record_recent_project(saved)
             self._dirty = False
             self._update_dock_title()
@@ -2255,9 +2782,12 @@ class NapariLutify(QWidget):
                 QMessageBox.warning(self, 'Invalid Project File', str(exc))
             return False
 
-        resolved = resolve_project_files(manifest, proj.parent, parent_widget=None if silent else self)
+        resolved, _missing_files, mismatches = resolve_project_files(
+            manifest, proj.parent, parent_widget=None if silent else self, return_details=True,
+        )
         assets_dir = resolve_assets_dir(manifest, proj)
         missing_assets: list[str] = []
+        preserved_missing_entries: list[dict] = []
 
         if manifest.get('measurements_config'):
             self.roi_model.config = SetMeasurementsConfig.from_dict(manifest['measurements_config'])
@@ -2281,7 +2811,12 @@ class NapariLutify(QWidget):
             orig_path = fentry.get('path', '')
             raw_path = resolved.get(orig_path)
             if not raw_path or not Path(raw_path).is_file():
-                missing_assets.append(f'Source file missing: {orig_path}')
+                mm = mismatches.get(orig_path)
+                if mm is not None:
+                    missing_assets.append(f'Source fingerprint mismatch: {orig_path} ({mm["reason"]})')
+                else:
+                    missing_assets.append(f'Source file missing: {orig_path}')
+                preserved_missing_entries.append(dict(fentry))
                 continue
             self.open_paths([raw_path])
             key = normcase(abspath(raw_path))
@@ -2307,27 +2842,7 @@ class NapariLutify(QWidget):
                 self.roi_model.rois = [r for r in self.roi_model.rois if r.scene_key != (key, s_key)]
 
                 for img, ch_cfg in zip(scene.images, sc_data.get('channels', [])):
-                    apply_channel_override(img, name=ch_cfg.get('name'), wavelength=ch_cfg.get('wavelength'),
-                                           colormap=ch_cfg.get('colormap'))
-                    img.auto_contrast = False
-                    img._should_calc_clims = False
-                    if ch_cfg.get('contrast_limits'):
-                        img.contrast_limits = tuple(ch_cfg['contrast_limits'])
-                    img.gamma = float(ch_cfg.get('gamma', 1.0))
-                    img.opacity = float(ch_cfg.get('opacity', 1.0))
-                    self._visibility[img] = bool(ch_cfg.get('visible', True))
-                    _DISPLAY_FLAGS[img] = {
-                        'invert': bool(ch_cfg.get('invert', False)),
-                        'saturation': bool(ch_cfg.get('saturation', False)),
-                        'log': bool(ch_cfg.get('log', False)),
-                        'scope': str(ch_cfg.get('scope', 'frame')),
-                    }
-                    if ch_cfg.get('properties'):
-                        img.metadata['napari_lutify_properties'] = ch_cfg['properties']
-                    if ch_cfg.get('scale') and len(ch_cfg['scale']) == img.ndim:
-                        img.scale = tuple(ch_cfg['scale'])
-                    if ch_cfg.get('units') and len(ch_cfg['units']) == img.ndim:
-                        img.units = tuple(ch_cfg['units'])
+                    self._restore_channel_state(img, ch_cfg)
                 for ann in sc_data.get('annotations', []):
                     atype = ann.get('type')
                     meta = {'napari_lutify_document_path': group.path, 'napari_lutify_document_scene': s_key}
@@ -2346,10 +2861,14 @@ class NapariLutify(QWidget):
                     if atype == 'shapes':
                         data = [np.asarray(d, dtype=float) for d in ann.get('data', [])]
                         opts['shape_type'] = ann.get('shape_type', 'polygon')
+                        if ann.get('edge_width'):
+                            opts['edge_width'] = list(ann['edge_width'])
                         layer = Layer.create(data, opts, 'shapes')
                         self._register(layer)
                     elif atype == 'points':
                         data = np.asarray(ann.get('data', []), dtype=float)
+                        if ann.get('size'):
+                            opts['size'] = np.asarray(ann['size'], dtype=float)
                         layer = Layer.create(data, opts, 'points')
                         self._register(layer)
                     elif atype in ('labels', 'child_image') and ann.get('asset'):
@@ -2372,12 +2891,19 @@ class NapariLutify(QWidget):
                             if ann.get('source_frame_indices'):
                                 meta['napari_lutify_source_frame_indices'] = dict(ann['source_frame_indices'])
                             opts['colormap'] = ann.get('colormap', 'gray')
+                            if ann.get('contrast_limits'):
+                                opts['contrast_limits'] = tuple(float(v) for v in ann['contrast_limits'])
+                            if ann.get('gamma') is not None:
+                                opts['gamma'] = float(ann['gamma'])
                             layer = Layer.create(arr, opts, 'image')
+                            if ann.get('contrast_limits'):
+                                layer.auto_contrast = False
+                                layer._should_calc_clims = False
                         self._register(layer)
                 for rdata in sc_data.get('rois', []):
                     rec = ROIRecord.from_dict(rdata, scene_key=(key, s_key))
                     self.roi_model.rois.append(rec)
-                # Restore saved active channel & view state (T/Z step, camera center & zoom)
+                # Restore saved active channel & view state (T/Z step, margins, camera center & zoom)
                 active_ch_name = sc_data.get('active_channel')
                 if active_ch_name:
                     scene.channel = next(
@@ -2387,11 +2913,16 @@ class NapariLutify(QWidget):
                 vdata = sc_data.get('view')
                 if isinstance(vdata, dict) and vdata.get('step') is not None:
                     n_step = len(vdata['step'])
+                    raw_margins = vdata.get('margins')
+                    if isinstance(raw_margins, list) and len(raw_margins) == 2 and all(len(m) == n_step for m in raw_margins):
+                        margins = (tuple(float(x) for x in raw_margins[0]), tuple(float(x) for x in raw_margins[1]))
+                    else:
+                        margins = ((0.0,) * n_step, (0.0,) * n_step)
                     scene.view = _ViewState(
                         tuple(vdata['step']),
                         tuple(vdata.get('order', range(n_step))),
                         int(vdata.get('ndisplay', 2)),
-                        ((0.0,) * n_step, (0.0,) * n_step),
+                        margins,
                         tuple(vdata.get('center', (0.0, 0.0))),
                         float(vdata.get('zoom', 1.0)),
                         tuple(vdata.get('angles', (0.0, 0.0, 90.0))),
@@ -2399,11 +2930,19 @@ class NapariLutify(QWidget):
 
         if active_target is not None:
             self._activate(*active_target, capture=False)
-        self._project_path = proj
+        self._last_load_missing_assets = list(missing_assets)
+        self._last_load_mismatches = dict(mismatches)
+        self._preserved_missing_files = preserved_missing_entries
+        self._partial_recovery = bool(missing_assets)
+        if self._partial_recovery:
+            # Protect original .lutify from accidental quick-save overwrite after partial recovery (Item 11)
+            self._partial_recovery_source_path = proj
+            self._project_path = None
+        else:
+            self._partial_recovery_source_path = None
+            self._project_path = proj
         record_recent_project(proj)
         self._dirty = False
-        self._last_load_missing_assets = list(missing_assets)
-        self._partial_recovery = bool(missing_assets)
         self._update_dock_title()
         self._sync_file_tree()
         self.roi_manager.refresh()
@@ -2443,10 +2982,76 @@ class NapariLutify(QWidget):
             self._project_notes = dlg.notes_text()
             self._mark_dirty()
 
+    def _restore_channel_state(self, img: Image, ch_cfg: dict):
+        """Restore complete channel display, spatial geometry, calibration, and sensor_max state (Item 02)."""
+        apply_channel_override(
+            img,
+            name=ch_cfg.get('name'),
+            wavelength=ch_cfg.get('wavelength'),
+            colormap=ch_cfg.get('colormap'),
+        )
+        img.auto_contrast = False
+        img._should_calc_clims = False
+        if ch_cfg.get('contrast_limits'):
+            img.contrast_limits = tuple(float(v) for v in ch_cfg['contrast_limits'])
+        img.gamma = float(ch_cfg.get('gamma', 1.0))
+        img.opacity = float(ch_cfg.get('opacity', 1.0))
+        self._visibility[img] = bool(ch_cfg.get('visible', True))
+        _DISPLAY_FLAGS[img] = {
+            'invert': bool(ch_cfg.get('invert', False)),
+            'saturation': bool(ch_cfg.get('saturation', False)),
+            'log': bool(ch_cfg.get('log', False)),
+            'scope': str(ch_cfg.get('scope', 'frame')),
+        }
+        orig_px = lutify_metadata(img.metadata, 'pixel_size_um')
+        if ch_cfg.get('original_pixel_size_um') is not None:
+            img.metadata['napari_lutify_original_pixel_size_um'] = tuple(ch_cfg['original_pixel_size_um'])
+        elif orig_px is not None and lutify_metadata(img.metadata, 'original_pixel_size_um') is None:
+            img.metadata['napari_lutify_original_pixel_size_um'] = tuple(orig_px)
+        if ch_cfg.get('properties'):
+            img.metadata['napari_lutify_properties'] = dict(ch_cfg['properties'])
+        if ch_cfg.get('sensor_max') is not None:
+            img.metadata['napari_lutify_sensor_max'] = float(ch_cfg['sensor_max'])
+        if ch_cfg.get('calibration_source'):
+            img.metadata['napari_lutify_calibration_source'] = str(ch_cfg['calibration_source'])
+        if ch_cfg.get('axis_labels') and len(ch_cfg['axis_labels']) == img.ndim:
+            img.axis_labels = tuple(str(a) for a in ch_cfg['axis_labels'])
+        if ch_cfg.get('scale') and len(ch_cfg['scale']) == img.ndim:
+            img.scale = tuple(float(v) for v in ch_cfg['scale'])
+        if ch_cfg.get('translate') and len(ch_cfg['translate']) == img.ndim:
+            img.translate = tuple(float(v) for v in ch_cfg['translate'])
+        if ch_cfg.get('units') and len(ch_cfg['units']) == img.ndim:
+            img.units = tuple(ch_cfg['units'])
+        if ch_cfg.get('pixel_size_um') and len(ch_cfg['pixel_size_um']) == img.ndim:
+            img.metadata['napari_lutify_pixel_size_um'] = tuple(
+                float(v) if v is not None else None for v in ch_cfg['pixel_size_um']
+            )
+        else:
+            sync_layer_calibration_metadata(img)
+        invalidate_layer_planes(img)
+
     def _pack_project_dialog(self):
         if self._project_path is None:
             self.save_project_as_dialog()
             if self._project_path is None:
+                return
+        elif self._dirty:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setWindowTitle('Unsaved Project Changes')
+            box.setText('This project has unsaved changes. Which version do you want to pack?')
+            save_pack_btn = box.addButton('Save && Pack Current State', QMessageBox.ButtonRole.AcceptRole)
+            pack_saved_btn = box.addButton('Pack Last Saved Version', QMessageBox.ButtonRole.ActionRole)
+            cancel_btn = box.addButton(QMessageBox.StandardButton.Cancel)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked == cancel_btn:
+                return
+            if clicked == save_pack_btn:
+                self.save_project_quick()
+                if self._dirty:
+                    return
+            elif clicked != pack_saved_btn:
                 return
         out, _ = QFileDialog.getSaveFileName(self, 'Pack Project Archive', f'{self._project_path.stem}_bundle.zip', 'ZIP Archive (*.zip)')
         if not out:

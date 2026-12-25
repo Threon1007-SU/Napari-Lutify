@@ -263,6 +263,108 @@ def _polyline_length(points: np.ndarray, pixel_size_um: tuple[float | None, floa
     return float(np.linalg.norm(diffs, axis=1).sum()), 'px'
 
 
+def compute_physical_region_morphology(
+    mask: np.ndarray,
+    pixel_size_um: tuple[float | None, float | None] = (None, None),
+) -> dict:
+    """Compute physical-space morphology for a binary 2D region, handling anisotropic (py, px) pixels (Item 10)."""
+    m = np.asarray(mask, dtype=bool)
+    n_px = int(m.sum())
+    py, px = pixel_size_um
+    calibrated = bool(py and px and py > 0 and px > 0)
+    sy = float(py) if calibrated else 1.0
+    sx = float(px) if calibrated else 1.0
+    px_area = sy * sx
+    area = n_px * px_area
+    if n_px == 0:
+        return {
+            'n_pixels': 0, 'area': 0.0, 'perimeter': 0.0, 'circularity': 0.0,
+            'solidity': 0.0, 'major_axis': 0.0, 'minor_axis': 0.0,
+            'aspect_ratio': float('nan'), 'feret': 0.0,
+            'centroid_y_px': float('nan'), 'centroid_x_px': float('nan'),
+            'centroid_y': float('nan'), 'centroid_x': float('nan'),
+            'calibrated': calibrated, 'px_area': px_area,
+        }
+
+    # Crop tightly around mask for fast contour & hull geometry
+    yy, xx = np.nonzero(m)
+    cy_px = float(yy.mean())
+    cx_px = float(xx.mean())
+    y0, y1 = int(yy.min()), int(yy.max()) + 1
+    x0, x1 = int(xx.min()), int(xx.max()) + 1
+    sub = m[y0:y1, x0:x1]
+    props = regionprops(sub.astype(np.uint8))
+    rp = props[0] if props else None
+    solidity = float(rp.solidity) if rp is not None else 1.0
+
+    # Physical inertia tensor (exact for isotropic AND anisotropic pixels!)
+    dy = (yy - cy_px) * sy
+    dx = (xx - cx_px) * sx
+    cov_yy = float(np.mean(dy * dy)) + (sy * sy) / 12.0
+    cov_xx = float(np.mean(dx * dx)) + (sx * sx) / 12.0
+    cov_yx = float(np.mean(dy * dx))
+    tr = cov_yy + cov_xx
+    disc = math.sqrt(max(0.0, (cov_yy - cov_xx) ** 2 + 4.0 * cov_yx * cov_yx))
+    lam1 = max(0.0, 0.5 * (tr + disc))
+    lam2 = max(0.0, 0.5 * (tr - disc))
+    major = 4.0 * math.sqrt(lam1)
+    minor = 4.0 * math.sqrt(lam2)
+    aspect_ratio = (major / minor) if minor > 1e-12 else float('nan')
+
+    # Physical perimeter & Feret diameter from scaled marching-squares contours
+    anisotropic = calibrated and not math.isclose(sy, sx, rel_tol=1e-4)
+    if not anisotropic and rp is not None:
+        perim = float(rp.perimeter) * sx
+        feret = float(rp.feret_diameter_max) * sx
+    else:
+        padded = np.pad(sub.astype(np.uint8), 1, mode='constant', constant_values=0)
+        contours = find_contours(padded, 0.5)
+        perim = 0.0
+        all_pts = []
+        for c in contours:
+            if len(c) >= 2:
+                scaled = c * np.array([sy, sx], dtype=float)
+                diffs = np.diff(scaled, axis=0)
+                perim += float(np.linalg.norm(diffs, axis=1).sum())
+                all_pts.append(scaled)
+        if all_pts:
+            pts = np.vstack(all_pts)
+            # Subsample hull vertices if very large
+            try:
+                from scipy.spatial import ConvexHull
+                if len(pts) >= 3:
+                    hull = ConvexHull(pts)
+                    v = pts[hull.vertices]
+                else:
+                    v = pts
+            except Exception:
+                v = pts[::max(1, len(pts) // 256)]
+            dmat = v[:, None, :] - v[None, :, :]
+            feret = float(np.sqrt(np.max(np.sum(dmat * dmat, axis=-1)))) if len(v) >= 2 else max(sy, sx)
+        else:
+            perim = 2.0 * (sy + sx)
+            feret = math.hypot(sy, sx)
+
+    circularity = min(1.0, (4.0 * math.pi * area / (perim ** 2))) if perim > 0 else 0.0
+    return {
+        'n_pixels': n_px,
+        'area': area,
+        'perimeter': perim,
+        'circularity': circularity,
+        'solidity': solidity,
+        'major_axis': major,
+        'minor_axis': minor,
+        'aspect_ratio': aspect_ratio,
+        'feret': feret,
+        'centroid_y_px': cy_px,
+        'centroid_x_px': cx_px,
+        'centroid_y': cy_px * sy,
+        'centroid_x': cx_px * sx,
+        'calibrated': calibrated,
+        'px_area': px_area,
+    }
+
+
 def measure_roi_on_planes(
     roi: ROIRecord,
     channel_planes: list[tuple[str, np.ndarray]],
@@ -278,49 +380,40 @@ def measure_roi_on_planes(
     py, px = pixel_size_um
     calibrated = bool(py and px and py > 0 and px > 0)
     px_area = (py * px) if calibrated else 1.0
-    len_scale = math.sqrt(px_area) if calibrated else 1.0
     area_unit = 'µm²' if calibrated else 'px²'
     len_unit = 'µm' if calibrated else 'px'
 
     is_line = roi.geometry_type in ('line', 'polyline')
     mask = None if is_line else roi.to_mask(ref_shape)
 
-    # Precompute geometric/morphological properties once
+    # Precompute physical-space geometric/morphological properties once (Item 10)
     geom = {}
     if is_line and roi.points is not None:
         length_val, l_unit = _polyline_length(roi.points, pixel_size_um)
         if cfg.length:
             geom[f'Length ({l_unit})'] = length_val
     elif mask is not None and mask.any():
-        n_px = int(mask.sum())
-        area_val = n_px * px_area
+        morph = compute_physical_region_morphology(mask, pixel_size_um)
+        geom['N Pixels'] = morph['n_pixels']
         if cfg.area:
-            geom[f'Area ({area_unit})'] = area_val
-        props = regionprops(mask.astype(np.uint8))
-        rp = props[0] if props else None
-        perim_px = float(rp.perimeter) if rp is not None else 0.0
-        perim_val = perim_px * len_scale
+            geom[f'Area ({area_unit})'] = morph['area']
         if cfg.perimeter:
-            geom[f'Perimeter ({len_unit})'] = perim_val
+            geom[f'Perimeter ({len_unit})'] = morph['perimeter']
         if cfg.circularity:
-            circ = (4.0 * math.pi * n_px / (perim_px ** 2)) if perim_px > 0 else 0.0
-            geom['Circularity'] = min(1.0, circ)
-        if cfg.solidity and rp is not None:
-            geom['Solidity'] = float(rp.solidity)
-        major_px = float(rp.axis_major_length) if rp is not None else 0.0
-        minor_px = float(rp.axis_minor_length) if rp is not None else 0.0
+            geom['Circularity'] = morph['circularity']
+        if cfg.solidity:
+            geom['Solidity'] = morph['solidity']
         if cfg.aspect_ratio:
-            geom['Aspect Ratio'] = (major_px / minor_px) if minor_px > 0 else float('nan')
-        if cfg.feret_diameter and rp is not None:
-            geom[f'Feret ({len_unit})'] = float(rp.feret_diameter_max) * len_scale
+            geom['Aspect Ratio'] = morph['aspect_ratio']
+        if cfg.feret_diameter:
+            geom[f'Feret ({len_unit})'] = morph['feret']
         if cfg.major_axis:
-            geom[f'Major Axis ({len_unit})'] = major_px * len_scale
+            geom[f'Major Axis ({len_unit})'] = morph['major_axis']
         if cfg.minor_axis:
-            geom[f'Minor Axis ({len_unit})'] = minor_px * len_scale
-        if cfg.centroid and rp is not None:
-            cy, cx = rp.centroid
-            geom[f'Centroid X ({len_unit})'] = cx * (px if calibrated else 1.0)
-            geom[f'Centroid Y ({len_unit})'] = cy * (py if calibrated else 1.0)
+            geom[f'Minor Axis ({len_unit})'] = morph['minor_axis']
+        if cfg.centroid:
+            geom[f'Centroid X ({len_unit})'] = morph['centroid_x']
+            geom[f'Centroid Y ({len_unit})'] = morph['centroid_y']
 
     # Collect per-channel intensity vectors
     channel_vectors = {}

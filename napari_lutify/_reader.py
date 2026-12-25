@@ -86,7 +86,7 @@ def read_microscopy(path):
 
 
 def _extract_nd2_timestamps(file, axes):
-    """Read per-frame relative acquisition timestamps in seconds from ND2."""
+    """Read per-frame relative acquisition timestamps in seconds from ND2 (grouping Z/P loops cleanly, Item 09)."""
     if 'T' not in axes:
         return None
     n_t = int(file.sizes.get('T', 0))
@@ -96,23 +96,65 @@ def _extract_nd2_timestamps(file, axes):
         events = file.events(orient='list')
         for key, scale in (('Time [s]', 1.0), ('Time [ms]', 1e-3), ('Time [m]', 60.0)):
             values = events.get(key)
-            if values is not None and len(values) >= n_t:
-                # Events can have one row per Z/P/T frame; group by T index if present.
-                t_indices = events.get('T Index')
-                if t_indices is not None and len(t_indices) == len(values):
-                    per_t = {}
-                    for ti, tv in zip(t_indices, values):
-                        if ti is not None and np.isfinite(ti) and tv is not None and np.isfinite(tv):
-                            idx = int(ti)
-                            if idx not in per_t:
-                                per_t[idx] = float(tv) * scale
-                    if len(per_t) == n_t:
-                        t0 = per_t[0]
-                        return [per_t[i] - t0 for i in range(n_t)]
-                arr = [float(v) * scale for v in values[:n_t] if v is not None and np.isfinite(v)]
+            if values is None or len(values) < n_t:
+                continue
+            # 1) Explicit T Index column (most reliable)
+            t_indices = events.get('T Index')
+            if t_indices is not None and len(t_indices) == len(values):
+                per_t = {}
+                for ti, tv in zip(t_indices, values):
+                    if ti is not None and np.isfinite(ti) and tv is not None and np.isfinite(tv):
+                        idx = int(ti)
+                        if idx not in per_t:
+                            per_t[idx] = float(tv) * scale
+                if len(per_t) == n_t and all(i in per_t for i in range(n_t)):
+                    t0 = per_t[0]
+                    return [per_t[i] - t0 for i in range(n_t)]
+
+            # 2) Exact 1-to-1 match with n_t
+            if len(values) == n_t:
+                arr = [float(v) * scale for v in values if v is not None and np.isfinite(v)]
                 if len(arr) == n_t:
                     t0 = arr[0]
                     return [v - t0 for v in arr]
+
+            # 3) Multi-loop events (e.g. T=3, Z=2 -> 6 rows: [0, 0.1, 5, 5.1, 10, 10.1]) without T Index:
+            #    filter by Z/P index == 0 if present, or group by exact non-spatial loop stride!
+            z_indices = events.get('Z Index')
+            p_indices = events.get('P Index')
+            if (z_indices is not None and len(z_indices) == len(values)) or (p_indices is not None and len(p_indices) == len(values)):
+                filtered = []
+                for idx_row, tv in enumerate(values):
+                    if z_indices is not None and z_indices[idx_row] not in (0, None):
+                        continue
+                    if p_indices is not None and p_indices[idx_row] not in (0, None):
+                        continue
+                    if tv is not None and np.isfinite(tv):
+                        filtered.append(float(tv) * scale)
+                if len(filtered) == n_t:
+                    t0 = filtered[0]
+                    return [v - t0 for v in filtered]
+
+            non_spatial = [a for a in axes if a not in ('Y', 'X', 'C', 'S')]
+            if 'T' in non_spatial and len(values) % n_t == 0:
+                stride = len(values) // n_t
+                t_pos = non_spatial.index('T')
+                inner_prod = prod(int(file.sizes.get(a, 1)) for a in non_spatial[t_pos + 1:])
+                all_other_prod = prod(int(file.sizes.get(a, 1)) for a in non_spatial if a != 'T')
+                if stride == inner_prod and stride > 1:
+                    sampled = [values[t * stride] for t in range(n_t)]
+                    arr = [float(v) * scale for v in sampled if v is not None and np.isfinite(v)]
+                    if len(arr) == n_t:
+                        t0 = arr[0]
+                        return [v - t0 for v in arr]
+                elif stride == all_other_prod and t_pos == 0 and stride > 1:
+                    sampled = [values[t * stride] for t in range(n_t)]
+                    arr = [float(v) * scale for v in sampled if v is not None and np.isfinite(v)]
+                    if len(arr) == n_t:
+                        t0 = arr[0]
+                        return [v - t0 for v in arr]
+            # Ambiguous event count (neither 1:1 nor verifiable loop stride): leave uncertain
+            # rather than slicing values[:n_t] across Z slices!
     except Exception:
         pass
     try:
@@ -660,12 +702,17 @@ def apply_calibration_override(layers, *, pixel_size_x_um=None, pixel_size_y_um=
         axes = tuple(str(a).strip().upper() for a in layer.axis_labels)
         scales = list(layer.scale)
         units = list(layer.units)
-        px_meta = list(lutify_metadata(layer.metadata, 'pixel_size_um') or [None] * layer.ndim)
+        orig_px_meta = lutify_metadata(layer.metadata, 'pixel_size_um')
+        if orig_px_meta is not None and lutify_metadata(layer.metadata, 'original_pixel_size_um') is None:
+            layer.metadata['napari_lutify_original_pixel_size_um'] = tuple(orig_px_meta)
+        px_meta = list(orig_px_meta or [None] * layer.ndim)
         if len(px_meta) < layer.ndim:
             px_meta.extend([None] * (layer.ndim - len(px_meta)))
         props = dict(lutify_metadata(layer.metadata, 'properties') or {})
+        updated_spatial = False
 
         def _update_axis(axis_names, value, unit_name, prop_key, update_px=True):
+            nonlocal updated_spatial
             if value is None or not _positive(value):
                 return
             props[prop_key] = {'value': float(value), 'source': 'Manual'}
@@ -675,6 +722,7 @@ def apply_calibration_override(layers, *, pixel_size_x_um=None, pixel_size_y_um=
                     units[idx] = unit_name
                     if update_px:
                         px_meta[idx] = float(value)
+                        updated_spatial = True
 
         _update_axis(('X',), pixel_size_x_um, 'micrometer', 'pixel_size_x_um', True)
         _update_axis(('Y',), pixel_size_y_um, 'micrometer', 'pixel_size_y_um', True)
@@ -693,8 +741,33 @@ def apply_calibration_override(layers, *, pixel_size_x_um=None, pixel_size_y_um=
 
         layer.metadata['napari_lutify_properties'] = props
         layer.metadata['napari_lutify_pixel_size_um'] = tuple(px_meta)
+        if updated_spatial:
+            layer.metadata['napari_lutify_calibration_source'] = 'Manual'
         layer.scale = tuple(scales)
         layer.units = tuple(units)
+
+
+def sync_layer_calibration_metadata(layer) -> tuple[float | None, ...]:
+    """Synchronize `napari_lutify_pixel_size_um` from live physical `layer.scale` / `layer.units`."""
+    ndim = int(getattr(layer, 'ndim', len(layer.scale)))
+    px_meta = list(lutify_metadata(layer.metadata, 'pixel_size_um') or [None] * ndim)
+    if len(px_meta) < ndim:
+        px_meta.extend([None] * (ndim - len(px_meta)))
+    elif len(px_meta) > ndim:
+        px_meta = px_meta[-ndim:]
+    scales = list(getattr(layer, 'scale', ()))
+    units = list(getattr(layer, 'units', ()))
+    for i in range(min(ndim, len(scales), len(units))):
+        try:
+            u = units[i]
+            val = float((float(scales[i]) * u).to('micrometer').magnitude)
+            if val > 0 and np.isfinite(val):
+                px_meta[i] = val
+        except Exception:
+            pass
+    result = tuple(px_meta)
+    layer.metadata['napari_lutify_pixel_size_um'] = result
+    return result
 
 
 def apply_channel_override(layer, *, name: str | None = None, wavelength: str | None = None,

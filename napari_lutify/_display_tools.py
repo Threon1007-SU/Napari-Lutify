@@ -27,20 +27,20 @@ from ._reader import (
 
 
 def _layer_pixel_size_um(layer) -> tuple[float | None, float | None]:
-    """Return (py_um, px_um) for the last two spatial axes of a layer."""
+    """Return `(py_um, px_um)` for the last two spatial axes using live physical scale first (Item 02)."""
+    if len(layer.scale) >= 2 and len(layer.units) >= 2:
+        try:
+            py_val = float((layer.scale[-2] * layer.units[-2]).to('micrometer').magnitude)
+            px_val = float((layer.scale[-1] * layer.units[-1]).to('micrometer').magnitude)
+            if py_val > 0 and px_val > 0 and np.isfinite(py_val) and np.isfinite(px_val):
+                return py_val, px_val
+        except Exception:
+            pass
     px = lutify_metadata(layer.metadata, 'pixel_size_um')
     if px is not None and len(px) >= 2:
         py_val, px_val = px[-2], px[-1]
         if py_val and px_val and py_val > 0 and px_val > 0:
             return float(py_val), float(px_val)
-    if len(layer.scale) >= 2 and len(layer.units) >= 2:
-        try:
-            py_val = float((layer.scale[-2] * layer.units[-2]).to('micrometer').magnitude)
-            px_val = float((layer.scale[-1] * layer.units[-1]).to('micrometer').magnitude)
-            if py_val > 0 and px_val > 0:
-                return py_val, px_val
-        except Exception:
-            pass
     return None, None
 
 
@@ -51,9 +51,26 @@ def _axis_index(layer, names: tuple[str, ...]) -> int | None:
     return None
 
 
-def extract_2d_plane(layer, t_index: int | None = None, z_index: int | None = None, *, dims=None, data_revision: int = 0) -> np.ndarray:
+def extract_2d_plane(
+    layer,
+    t_index: int | None = None,
+    z_index: int | None = None,
+    *,
+    axis_indices: dict[str, int] | None = None,
+    step_override: tuple | None = None,
+    dims=None,
+    data_revision: int = 0,
+) -> np.ndarray:
     """Slice a single 2D (or 2D RGB) plane using the shared raw-plane cache."""
-    return get_cached_2d_plane(layer, t_index=t_index, z_index=z_index, dims=dims, data_revision=data_revision)
+    return get_cached_2d_plane(
+        layer,
+        t_index=t_index,
+        z_index=z_index,
+        axis_indices=axis_indices,
+        step_override=step_override,
+        dims=dims,
+        data_revision=data_revision,
+    )
 
 
 @dataclass(frozen=True)
@@ -244,8 +261,16 @@ def composite_channel_contributions(
     return np.clip(merged * np.float32(255.0) + np.float32(0.5), 0.0, 255.0).astype(np.uint8)
 
 
-def render_channels_rgb(layers, *, t_index: int | None = None, z_index: int | None = None,
-                        selected_channel_name: str | None = None, dims=None) -> np.ndarray:
+def render_channels_rgb(
+    layers,
+    *,
+    t_index: int | None = None,
+    z_index: int | None = None,
+    axis_indices: dict[str, int] | None = None,
+    layer_steps: dict | None = None,
+    selected_channel_name: str | None = None,
+    dims=None,
+) -> np.ndarray:
     """Composite one or more napari Image layers into an uint8 (H, W, 3) RGB image."""
     active = []
     for idx, layer in enumerate(layers):
@@ -262,7 +287,13 @@ def render_channels_rgb(layers, *, t_index: int | None = None, z_index: int | No
 
     contribs = []
     for idx, layer in active:
-        plane = extract_2d_plane(layer, t_index=t_index, z_index=z_index, dims=dims)
+        step_ov = None
+        if layer_steps:
+            step_ov = layer_steps.get(layer) if layer in layer_steps else layer_steps.get(id(layer))
+        plane = extract_2d_plane(
+            layer, t_index=t_index, z_index=z_index,
+            axis_indices=axis_indices, step_override=step_ov, dims=dims,
+        )
         spec = snapshot_channel_lut_spec(layer, channel_index=idx)
         contribs.append(map_single_channel_float(plane, spec))
     return composite_channel_contributions(contribs)
